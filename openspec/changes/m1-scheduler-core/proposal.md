@@ -1,0 +1,47 @@
+## Why
+
+execyra（设计文档代号 RunHarbor）是一个以 PostgreSQL 为唯一状态权威的 Coding Agent 执行控制面，核心承诺是"任务状态可信、故障可恢复、执行可隔离、结果可追踪"。本 change 交付第一个里程碑 M1 的门槛：Schema、状态机、原子 Claim、Lease/Fencing/Retry 及其数据库级竞争测试，使服务端 G1/G2 验收断言可在真实 PostgreSQL 上独立验证。后续 M2（Daemon）/ M3（Adapter 与 CLI）/ M4（故障注入与 Demo）都建立在这套数据模型、内部契约与执行保证边界之上。
+
+本提案已按 M1 Spec Review 修订：补齐 5 个 P0（Claim 幂等重放矩阵与请求指纹、Task 级 fencing_epoch 与所有权 CAS、完整取消矩阵与 `cancel_unconfirmed` 出口、逻辑所有权 vs 物理执行保证、退避档位与失败分类矩阵）与 P1 改进（Daemon 身份/incarnation/draining、认证边界、事件分配与去重契约、配额对账、迁移纪律、新增 RH-M1-015..019 用例）。
+
+本提案已按 M1 Design Review 进一步修订：修复 4 个 P0（Attempt 增加独立 `leased` 状态并明确各操作允许状态表；Claim 重放接受 `leased|running` 且任务 `cancelling` 时不授予启动授权；Daemon incarnation 由受认证的注册端点建立并纳入所有权 CAS；配额预占以 `quota_reservations` 持久化作用域快照）与 6 个 P1（Complete 重放返回原始提交结果信封、Lease Token 引入 `key_version` 轮换、全局锁顺序与 `clock_timestamp()` 判定、SQLSTATE 分类重试、审计事件固定安全 payload Schema、SSRF 在 M1 仅做输入校验），并将 `termination_confirmed`/`execution_cleanup_status` 与 Task 终态分离、新增 RH-M1-020..025 用例（其中 020/021/023/024 为 Release Gates）。
+
+本提案已按 M1 Design Review 第三轮完成小范围修订（不扩大 M1 范围）：Register 与 Claim 通过 Daemon 行锁串行化并在提交前复验 incarnation（线性化以事务提交顺序为准）；Quota `limit` 作为准入限制（允许 `in_use > limit`，数据库为运行时权威、`QUOTA_SYNC` 显式同步）；Complete 重放仅在 `result_fingerprint IS NOT NULL` 时重放，Reconciler 回收后的迟到 Complete 返回 409 `STALE_LEASE`；`current_attempt_id` 在非活跃状态同事务清空并由 `latest_attempt` 暴露历史；并补齐外键/唯一约束、Secret Rotation 窗口语义、单次 `decision_time = clock_timestamp()`、`confirmed` 语义边界与迁移恢复纪律，新增 RH-M1-026..030（其中 026/027/028/029 为 Release Gates）。
+
+本提案已按 Implementation Readiness 复审完成三处实现级澄清（APPROVED FOR IMPLEMENTATION）：Claim 在取得任何表行锁前对 `(daemon_id, request_id)` 获取事务级 advisory lock 并提前查询 `claim_requests` 进入只读重放矩阵（`claim_requests` 主键唯一约束仍为最终保护）；已终结的幂等 Complete Replay 仍要求 incarnation 匹配（旧 incarnation 409 `STALE_INCARNATION`，新 incarnation 复用旧 token 409 `STALE_LEASE`，历史结果只读走管理面快照）；`VerifyQuotaInvariants` 在 `REPEATABLE READ READ ONLY` 一致性快照中执行。实现按 design 的 6 个批次分批推进，每批次以对应 RH 用例与 `go test ./...`、`go test -race ./...` 为准入。
+
+## What Changes
+
+- 建立 Go 工程骨架：module `github.com/emmansun/execyra`，`cmd/execyra-api`（API + reconciler），`cmd/execyrad`（M2 起）、`cmd/execyra`（M3 起）占位，以及 `internal/{task,scheduler,store,api,events,clock,config}`。
+- 新增全部核心表的迁移：`tasks`（含 Task 级 `fencing_epoch`、`version`、`event_seq`、`current_attempt_id`）、`attempts`（状态含 `leased`，含 `incarnation_id`、`lease_key_version`、`termination_result`、`termination_confirmed`、`execution_cleanup_status`、`committed_task_status`、`result_fingerprint`）、`claim_requests`、`leases`（含 `key_version`；`attempt_id` 唯一并引用 `attempts(id)`）、`quota_reservations`（`attempt_id` + `scope_key` 的配额预占快照，外键分别引用 `attempts(id)` 与 `quotas(scope_key) ON DELETE RESTRICT`）、`events`（服务端 `task_seq` + `(attempt_id,daemon_seq)` 双序号、固定安全 `payload`）、`daemons`（`current_incarnation_id`、`registered_at`、`active|draining|quarantined`）、`quotas`（`CHECK (limit >= 0)` 与 `CHECK (in_use >= 0)`，不设 `in_use <= limit`）、`idempotency_keys`、`api_tokens`（含 `daemon_id` 绑定）。
+- 状态机与审计：Task 状态 `queued → leased → running → succeeded/failed/cancelled`，失败重试走 `retry_wait → queued`，取消矩阵覆盖 `queued/retry_wait → cancelled` 直接终结、`leased/running → cancelling`、`cancelling → cancelled`（仅 Daemon 上报终止结果后）或 `cancelling → failed(cancel_unconfirmed)`（Lease 过期且终止未确认）；Attempt 状态独立建模（`leased → running → succeeded/failed/cancelled/lease_expired`），并以 `termination_confirmed` 与 `execution_cleanup_status` 将执行清理状态与 Task 终态分离；Lease 释放（Complete 终结、Complete 进入 `retry_wait`、Reconciler 回收）与 `tasks.current_attempt_id` 置 NULL 在同一事务内完成，`attempts` 保留全部历史（`current_attempt_id` 仅在 `leased|running|cancelling` 指向当前 attempt）；每次状态转换同事务写 `events`（固定安全 payload Schema，不含 instruction 原文/token/secret）且 `task_seq` 通过 Task 行计数器原子分配。
+- Scheduler：全局锁顺序（Task → Attempt → Lease → Quota(scope_key 升序) → Daemon → 插入幂等/预占行），Register 以 `FOR UPDATE` 锁 Daemon 行，Claim/Heartbeat/Start/Complete 在提交前同样持 Daemon 行锁复验 `current_incarnation_id` 与 `status`（线性化以事务提交顺序为准）；`FOR UPDATE SKIP LOCKED` 原子 Claim；Task 行内 `fencing_epoch+1`；同事务按 `scope_key` 锁配额行并写入 `quota_reservations` 作为唯一预占凭证与作用域快照，释放时按快照逐项回减（幂等单次），`limit` 仅为准入限制（`in_use >= limit` 拒绝新预占，降低 limit 不取消/驱逐既有任务），数据库 `quotas` 为运行时权威、环境变量仅补插缺失 scope（`QUOTA_SYNC=true` 才更新已有 `limit` 且不改 `in_use`）；Claim 先取 `(daemon_id, request_id)` 事务级 advisory lock 并前置判定 `claim_requests`（命中即只读重放），未命中才执行正常 Claim 事务；`(daemon_id, request_id)` 幂等 + 请求指纹 + 重放矩阵（接受 `leased|running`，任务 `cancelling` 只回放同一 Lease 并带 `cancel_requested=true`，不延 TTL/不增 epoch/不加配额；错误码 `CLAIM_REQUEST_CONFLICT` / `CLAIM_EXPIRED` / `CLAIM_SETTLED` / `CLAIM_REPLAY_UNAVAILABLE`）；带 `key_version` 的确定性 HMAC Lease Token（绑定 key_version、task_id、attempt_id、daemon_id、epoch，DB 仅存哈希，双 secret 有界轮换窗口仅需覆盖仍有效的旧密钥 Lease（历史已终结 Claim 在旧密钥移除后仍返回 `CLAIM_SETTLED`/`CLAIM_EXPIRED`，不重算 token、不恢复所有权），启动校验密钥不变量 fail fast）；统一所有权 CAS（允许状态集合、Task 当前 attempt、epoch、Lease owner、incarnation 双匹配、token hash + key_version、取得行锁后单次采样 `decision_time = clock_timestamp()` 并在同一事务的判定与写入中复用）；仅 40001/40P01 有界重试且不新建 attempt，23505 按约束名分类（重放/查重/`INTERNAL`）；退避 `30s→120s→300s(封顶)` ±20% jitter 与失败分类矩阵；Reconciler 按锁顺序回收过期 Lease 并在事务内终结/重试，回收置 `result_fingerprint` 为 NULL 并同事务清空 `current_attempt_id`，迟到 Complete 返回 409 `STALE_LEASE`；已终结 attempt 仅当 `result_fingerprint IS NOT NULL` 时按原始请求指纹重放原始提交结果。
+- 管理面 REST API（`management` 角色）：`POST /v1/tasks`（Idempotency-Key + canonical request hash + 默认 24h 保留期，instruction 正文不通过任何 API/日志/事件返回）、`GET /v1/tasks/{id}`（含 version、`current_attempt`（非活跃为 null，含 `termination_confirmed`/`execution_cleanup_status`）、`latest_attempt` 历史摘要、lease）、`GET /v1/tasks`（过滤 + 稳定键集分页）、`POST /v1/tasks/{id}/cancel`（取消矩阵，200/202）、`GET /v1/tasks/{id}/events?after_seq=&limit=`（固定安全 `payload`）、`GET /v1/daemons`（含 `current_incarnation_id`/`registered_at`）。
+- 内部面 API（`daemon` 角色）：`POST /internal/daemons/register`（受认证登记 `incarnation_id`，`FOR UPDATE` 锁 Daemon 行后原子接管单写者语义，旧 incarnation 一律 409 `STALE_INCARNATION`，与 Claim 竞争按事务提交顺序线性化）、`POST /internal/claims`（200/204/409/403；daemon 身份由凭据派生，提交前持 Daemon 行锁复验 `incarnation_id` 与 `status='active'`，创建 `leased` Attempt）、`POST /internal/attempts/{id}/heartbeat`（允许 `leased|running`）、`POST /internal/attempts/{id}/start`（`leased → running`，拒绝过期 Lease 与取消意图）、`POST /internal/attempts/{id}/complete`（允许 `running` 或有取消意图的 `leased`；活跃路径删除 lease 并清空 `current_attempt_id`，已终结路径仅在 `result_fingerprint IS NOT NULL` 时按指纹返回原始提交结果信封、Reconciler 回收后的迟到 Complete 返回 409 `STALE_LEASE`、冲突 409、取消优先、`termination_result` 校验与清理状态映射）、`POST /internal/attempts/{id}/events` 占位 501（M2 契约冻结于 design D13）。
+- 规范性的"Consistency and Execution Guarantees"契约写入 design 与各 capability spec：逻辑所有权唯一 ≠ 物理执行恰好一次；清理状态（`termination_confirmed`/`execution_cleanup_status`）与 Task 终态分离持久化，`confirmed` 仅表示执行方声明（真实清理确认与收到 `STALE_INCARNATION` 后立即停止执行为 M2 Runtime Daemon 要求）；M2 强制每 Attempt 隔离与进程树终止。
+- 测试工具链：FakeDaemon（注册与切换 incarnation、身份伪造、未 Start 重放、旧 request 重放、termination_result、Complete 原始结果信封、回收后迟到 Complete 断言 409 `STALE_LEASE`）、可注入 Clock、testcontainers PostgreSQL 夹具（含独立连接持锁制造到期边界锁等待、配额 limit 降至低于 `in_use`、Register/Claim 并发竞争辅助）、多进程竞争 harness；落地 RH-002/003（服务端）/004/006/007/009/010/011/013（服务端）及新增 RH-M1-015..030（其中 RH-M1-020/021/023/024/026/027/028/029 为 Release Gates），并把"至多一个权威 Lease"（M1 目标）与"至多一个运行中 Agent 进程"（M2 目标）作为两个独立测试目标。
+- 迁移与恢复纪律：开发/测试环境允许销毁重建空库（testcontainers）；正式部署不支持把 drop schema 当作常规回滚（会删除 Task/Attempt/Lease/Event/审计历史），生产恢复采用数据库备份、PITR 或经评审的数据迁移方案。
+- 非目标（M2–M4）：`execyrad` 进程执行与物理隔离保证、Provider Adapter、CLI 子命令、指标暴露、故障注入套件、E2E CVE Demo。
+
+## Capabilities
+
+### New Capabilities
+
+- `task-lifecycle`: Task/Attempt 独立状态机与合法转移（Attempt 初始 `leased`）、取消矩阵、终态不可逆、attempt_no 单调递增、Complete 结果裁决与线性化、清理状态与终态分离（`confirmed` 语义边界）、`current_attempt_id` 生命周期与历史 Attempt 保留、同事务审计事件（Task 行计数器分配 task_seq、固定安全 payload）、逻辑所有权与物理执行保证边界。
+- `scheduler-lease`: 原子 Claim 与全局锁顺序、`quota_reservations` 预占/单次释放/启动对账、Claim 幂等与请求指纹重放矩阵、带 `key_version` 的确定性 HMAC Token 与轮换、Task 级 Fencing Epoch 与所有权 CAS（含 Daemon 行锁复验 incarnation、单次 `decision_time = clock_timestamp()`）、SQLSTATE 分类重试、失败分类/退避/重试边界、配额准入限制与 DB 运行时权威、Reconciler 回收（含 `cancel_unconfirmed` 与迟到 Complete 409 `STALE_LEASE`）。
+- `management-api`: 任务创建/查询/列表/取消/事件/daemon 列表的 REST 契约、Idempotency-Key 指纹与保留期、快照 `current_attempt`/`latest_attempt`、取消矩阵状态码、请求校验与错误码、Bearer Token 认证与角色隔离。
+- `daemon-internal-api`: 受认证的 Daemon 注册与 incarnation 接管（Daemon 行锁与提交前复验、与 Claim 按提交顺序线性化）、Claim/Heartbeat/Start/Complete 契约与状态码、凭据派生 daemon 身份、终止结果与结果指纹幂等（原始结果信封，`result_fingerprint IS NULL` 返回 409 `STALE_LEASE`）、事件上传占位与 M2 契约引用。
+- `test-harness`: FakeDaemon、Fake Clock、PostgreSQL 集成夹具（含到期边界锁等待、配额降额与 Register/Claim 竞争辅助）与多进程竞争驱动、双测试目标分离报告、RH 编号用例映射（含 RH-M1-015..030）。
+
+### Modified Capabilities
+
+（无，仓库尚无既有 spec。）
+
+## Impact
+
+- 新增目录：`cmd/execyra-api/`、`internal/{task,scheduler,store,api,events,clock,config,testkit}`、`migrations/`、`test/integration/`、`deploy/compose/`。
+- 依赖：Go 1.26、`pgx/v5`、`sqlc`、`goose`、`google/uuid` v7、`prometheus/client_golang`、`testcontainers-go`、`cobra`（M3 接线）。
+- 外部可见 API：管理面 `/v1/*` 与内部面 `/internal/*` 的 M1 子集；二进制名称统一为 `execyra-*`。
+- 运行依赖：PostgreSQL（首版单实例）；不引入 Redis/Kafka/Temporal。
+- Release Gate 定位修正：M1 关闭 **G1 服务端验收**（RH-002/004/009/011 + RH-M1-015..030 中服务端部分）与 **G2 服务端恢复部分**（RH-003/006/010），并纳入 Gate 用例 **RH-M1-020/021/023/024/026/027/028/029**（未 Start 重放、incarnation 切换、并发无死锁无泄漏、到期边界时钟语义、Register vs Claim 竞争、迟到 Complete、Quota Limit 降额、`current_attempt_id` 生命周期）；端到端 G1/G2 中涉及真实 Daemon 物理执行的部分、G3/G5/G6 归 M2–M4；G4 的 CLI 日志追踪部分归 M2/M3。
+- 排期提示：评审估算 M1 单工程师约 26–39 人日；若 3 周死线固定，可裁剪项见 design Risks（`GET /v1/daemons`、Daemon draining 生命周期、高级分页等；受认证的 Daemon 注册端点不可裁剪，它是 incarnation 所有权校验的前提），不可裁剪核心为 Claim/Lease/Fencing/Retry/Cancel 及其数据库测试。

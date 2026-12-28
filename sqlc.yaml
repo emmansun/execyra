@@ -1,0 +1,21 @@
+# Generate typed queries (sqlc v1.31.1 is tracked as a Go tool in go.mod):
+#   go tool sqlc generate
+# or verify queries without writing files:
+#   go tool sqlc vet
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "migrations/0001_init.sql"
+    queries: "internal/store/queries"
+    gen:
+      go:
+        package: "store"
+        out: "internal/store"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "uuid"
+            nullable: true
+            go_type: "github.com/google/uuid.NullUUID"

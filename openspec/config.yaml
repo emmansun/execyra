@@ -1,0 +1,20 @@
+schema: spec-driven
+
+context: |
+  Project: execyra (design codename RunHarbor) — a lightweight Coding Agent execution control plane in Go.
+  Binaries: execyra-api (API + reconciler), execyrad (runtime daemon, Linux only), execyra (CLI).
+  Go module: github.com/emmansun/execyra. Go 1.26.
+  Stack: PostgreSQL as single source of truth; pgx/v5 + sqlc + goose; net/http stdlib routing; log/slog; prometheus/client_golang; google/uuid v7; cobra (CLI); testcontainers-go.
+  Core semantics: database-enforced single active Lease per Task with epoch fencing and versioned terminal writes; external side effects (Git/network) are at-least-once only, never exactly-once.
+  Source specs: RunHarbor_Agent_Execution_Engine_设计文档_v0.1.docx and RunHarbor_Test_Validation_Plan_v0.1.docx (invariants INV-01..07, test cases RH-001..RH-014, release gates G1..G6).
+  Planned milestones as 4 sequential OpenSpec changes: m1-scheduler-core, m2-daemon-runtime, m3-adapters-and-cli, m4-reliability-and-demo.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always include a "Non-goals" section
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
