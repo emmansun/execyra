@@ -62,6 +62,69 @@ func (q *Queries) CASMarkTaskCancelling(ctx context.Context, arg CASMarkTaskCanc
 	return i, err
 }
 
+const cASReleaseTask = `-- name: CASReleaseTask :one
+UPDATE tasks
+SET status = $1,
+    current_attempt_id = NULL,
+    error_code = $2,
+    next_run_at = COALESCE($3, next_run_at),
+    version = version + 1,
+    updated_at = clock_timestamp()
+WHERE id = $4
+  AND status = $5
+  AND version = $6
+  AND current_attempt_id = $7
+RETURNING id, provider, repo_url, ref, instruction, instruction_sha256, status, priority, max_attempts, next_run_at, current_attempt_id, fencing_epoch, version, cancel_requested_at, error_code, event_seq, created_at, updated_at
+`
+
+type CASReleaseTaskParams struct {
+	NewStatus         string
+	ErrorCode         pgtype.Text
+	NextRunAt         pgtype.Timestamptz
+	ID                uuid.UUID
+	ExpectedStatus    string
+	ExpectedVersion   int64
+	ExpectedAttemptID uuid.NullUUID
+}
+
+// Releases the current attempt: non-active target status, NULL
+// current_attempt_id, optional error_code and next_run_at, version+1. The
+// expected current_attempt_id is part of the CAS predicate so a stale attempt
+// can never release a newer attempt's task.
+func (q *Queries) CASReleaseTask(ctx context.Context, arg CASReleaseTaskParams) (Task, error) {
+	row := q.db.QueryRow(ctx, cASReleaseTask,
+		arg.NewStatus,
+		arg.ErrorCode,
+		arg.NextRunAt,
+		arg.ID,
+		arg.ExpectedStatus,
+		arg.ExpectedVersion,
+		arg.ExpectedAttemptID,
+	)
+	var i Task
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.RepoUrl,
+		&i.Ref,
+		&i.Instruction,
+		&i.InstructionSha256,
+		&i.Status,
+		&i.Priority,
+		&i.MaxAttempts,
+		&i.NextRunAt,
+		&i.CurrentAttemptID,
+		&i.FencingEpoch,
+		&i.Version,
+		&i.CancelRequestedAt,
+		&i.ErrorCode,
+		&i.EventSeq,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const cASUpdateTaskStatus = `-- name: CASUpdateTaskStatus :one
 UPDATE tasks
 SET status = $1,
@@ -233,6 +296,35 @@ func (q *Queries) IncrementTaskFencingEpoch(ctx context.Context, id uuid.UUID) (
 	return fencing_epoch, err
 }
 
+const listDueRetryWaitTaskIDs = `-- name: ListDueRetryWaitTaskIDs :many
+SELECT id FROM tasks
+WHERE status = 'retry_wait'
+  AND next_run_at <= clock_timestamp()
+ORDER BY next_run_at ASC, id ASC
+LIMIT $1
+`
+
+// Reconciler promotes due retry_wait tasks back to queued (design D6).
+func (q *Queries) ListDueRetryWaitTaskIDs(ctx context.Context, limitCount int32) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listDueRetryWaitTaskIDs, limitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTasks = `-- name: ListTasks :many
 SELECT id, provider, repo_url, ref, instruction, instruction_sha256, status, priority, max_attempts, next_run_at, current_attempt_id, fencing_epoch, version, cancel_requested_at, error_code, event_seq, created_at, updated_at FROM tasks
 ORDER BY created_at DESC, id DESC
@@ -366,6 +458,36 @@ SELECT id, provider, repo_url, ref, instruction, instruction_sha256, status, pri
 
 func (q *Queries) LockTaskByID(ctx context.Context, id uuid.UUID) (Task, error) {
 	row := q.db.QueryRow(ctx, lockTaskByID, id)
+	var i Task
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.RepoUrl,
+		&i.Ref,
+		&i.Instruction,
+		&i.InstructionSha256,
+		&i.Status,
+		&i.Priority,
+		&i.MaxAttempts,
+		&i.NextRunAt,
+		&i.CurrentAttemptID,
+		&i.FencingEpoch,
+		&i.Version,
+		&i.CancelRequestedAt,
+		&i.ErrorCode,
+		&i.EventSeq,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const lockTaskByIDSkipLocked = `-- name: LockTaskByIDSkipLocked :one
+SELECT id, provider, repo_url, ref, instruction, instruction_sha256, status, priority, max_attempts, next_run_at, current_attempt_id, fencing_epoch, version, cancel_requested_at, error_code, event_seq, created_at, updated_at FROM tasks WHERE id = $1 FOR UPDATE SKIP LOCKED
+`
+
+func (q *Queries) LockTaskByIDSkipLocked(ctx context.Context, id uuid.UUID) (Task, error) {
+	row := q.db.QueryRow(ctx, lockTaskByIDSkipLocked, id)
 	var i Task
 	err := row.Scan(
 		&i.ID,

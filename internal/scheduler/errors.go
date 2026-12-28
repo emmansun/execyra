@@ -7,18 +7,24 @@ import (
 
 // Stable protocol error codes emitted by the scheduler services (design D3/D4).
 const (
-	CodeClaimRequestConflict     = "CLAIM_REQUEST_CONFLICT"
-	CodeClaimReplayUnavailable   = "CLAIM_REPLAY_UNAVAILABLE"
-	CodeClaimSettled             = "CLAIM_SETTLED"
-	CodeClaimExpired             = "CLAIM_EXPIRED"
-	CodeDaemonIdentityMismatch   = "DAEMON_IDENTITY_MISMATCH"
-	CodeDaemonNotRegistered      = "DAEMON_NOT_REGISTERED"
-	CodeStaleIncarnation         = "STALE_INCARNATION"
-	CodeDaemonDraining           = "DAEMON_DRAINING"
-	CodeDaemonQuarantined        = "DAEMON_QUARANTINED"
-	CodeTXConflictRetryExhausted = "TX_CONFLICT_RETRY_EXHAUSTED"
-	CodeInternal                 = "INTERNAL"
-	CodeInvalidRequest           = "INVALID_REQUEST"
+	CodeClaimRequestConflict      = "CLAIM_REQUEST_CONFLICT"
+	CodeClaimReplayUnavailable    = "CLAIM_REPLAY_UNAVAILABLE"
+	CodeClaimSettled              = "CLAIM_SETTLED"
+	CodeClaimExpired              = "CLAIM_EXPIRED"
+	CodeDaemonIdentityMismatch    = "DAEMON_IDENTITY_MISMATCH"
+	CodeDaemonNotRegistered       = "DAEMON_NOT_REGISTERED"
+	CodeStaleIncarnation          = "STALE_INCARNATION"
+	CodeDaemonDraining            = "DAEMON_DRAINING"
+	CodeDaemonQuarantined         = "DAEMON_QUARANTINED"
+	CodeStaleLease                = "STALE_LEASE"
+	CodeCancellationRequested     = "CANCELLATION_REQUESTED"
+	CodeAlreadyFinalized          = "ALREADY_FINALIZED"
+	CodeTerminationResultRequired = "TERMINATION_RESULT_REQUIRED"
+	CodeInvalidOutcome            = "INVALID_OUTCOME"
+	CodeInvalidTerminationResult  = "INVALID_TERMINATION_RESULT"
+	CodeTXConflictRetryExhausted  = "TX_CONFLICT_RETRY_EXHAUSTED"
+	CodeInternal                  = "INTERNAL"
+	CodeInvalidRequest            = "INVALID_REQUEST"
 )
 
 // Error is a scheduler domain error with a stable protocol code, HTTP status

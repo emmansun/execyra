@@ -201,6 +201,92 @@ func ReleaseLeaseAndClearCurrentAttempt(ctx context.Context, db DBTX, params Rel
 	return lease, row, nil
 }
 
+// ReleaseTaskOutcomeParams are the inputs for ReleaseTaskOutcome.
+type ReleaseTaskOutcomeParams struct {
+	TaskID            uuid.UUID
+	ExpectedStatus    task.Status
+	ExpectedVersion   int64
+	ExpectedAttemptID uuid.UUID
+	// NewStatus is the non-active Task status committed in the same CAS.
+	NewStatus task.Status
+	// ErrorCode is recorded on tasks.error_code; empty leaves it NULL.
+	ErrorCode string
+	// NextRunAt is only applied when non-nil (Complete/Reconciler retry_wait).
+	NextRunAt *time.Time
+	// CancelIntent allows an active Task carrying a committed cancellation
+	// intent (cancelling, or cancel_requested_at set) to resolve directly to
+	// cancelled/failed during Complete cancellation confirmation. Without
+	// CancelIntent the base state machine transitions are enforced unchanged.
+	CancelIntent bool
+}
+
+// ReleaseTaskOutcome atomically releases the Task's current attempt: it CASes
+// the Task to a non-active status, clears current_attempt_id, optionally
+// records error_code and next_run_at, and increments version. The CAS predicate
+// includes current_attempt_id so a stale Attempt can never release a Task now
+// owned by another Attempt. Callers MUST already hold the Task row lock
+// (design D17) and MUST delete the lease row in the same transaction.
+func ReleaseTaskOutcome(ctx context.Context, db DBTX, params ReleaseTaskOutcomeParams) (Task, error) {
+	if params.TaskID == uuid.Nil {
+		return Task{}, errors.New("ReleaseTaskOutcome: task id is required")
+	}
+	if params.ExpectedAttemptID == uuid.Nil {
+		return Task{}, errors.New("ReleaseTaskOutcome: expected attempt id is required")
+	}
+	if !params.ExpectedStatus.Valid() {
+		return Task{}, fmt.Errorf("ReleaseTaskOutcome: invalid expected status %q", params.ExpectedStatus)
+	}
+	if !params.NewStatus.Valid() {
+		return Task{}, fmt.Errorf("ReleaseTaskOutcome: invalid new status %q", params.NewStatus)
+	}
+	if params.NewStatus.Active() {
+		return Task{}, fmt.Errorf("ReleaseTaskOutcome: new status %q must be non-active", params.NewStatus)
+	}
+	if params.ExpectedVersion < 1 {
+		return Task{}, fmt.Errorf("ReleaseTaskOutcome: expected version %d must be >= 1", params.ExpectedVersion)
+	}
+	cancelResolution := params.CancelIntent && params.ExpectedStatus.Active() &&
+		(params.NewStatus == task.StatusCancelled || params.NewStatus == task.StatusFailed)
+	if !cancelResolution {
+		if err := task.ValidateTransition(params.ExpectedStatus, params.NewStatus); err != nil {
+			return Task{}, err
+		}
+	}
+	var errorCode pgtype.Text
+	if params.ErrorCode != "" {
+		errorCode = pgtype.Text{String: params.ErrorCode, Valid: true}
+	}
+	var nextRunAt pgtype.Timestamptz
+	if params.NextRunAt != nil {
+		if params.NextRunAt.IsZero() {
+			return Task{}, errors.New("ReleaseTaskOutcome: next_run_at must not be zero")
+		}
+		nextRunAt = pgtype.Timestamptz{Time: *params.NextRunAt, Valid: true}
+	}
+	row, err := New(db).CASReleaseTask(ctx, CASReleaseTaskParams{
+		NewStatus:         string(params.NewStatus),
+		ErrorCode:         errorCode,
+		NextRunAt:         nextRunAt,
+		ID:                params.TaskID,
+		ExpectedStatus:    string(params.ExpectedStatus),
+		ExpectedVersion:   params.ExpectedVersion,
+		ExpectedAttemptID: uuid.NullUUID{UUID: params.ExpectedAttemptID, Valid: true},
+	})
+	if err != nil {
+		return Task{}, wrapNoRows(err, ErrTaskCASConflict,
+			"release task %s %s->%s (expected version %d, attempt %s)",
+			params.TaskID, params.ExpectedStatus, params.NewStatus, params.ExpectedVersion, params.ExpectedAttemptID)
+	}
+	committed, err := task.ParseStatus(row.Status)
+	if err != nil {
+		return Task{}, fmt.Errorf("ReleaseTaskOutcome: task %s returned %w", params.TaskID, err)
+	}
+	if err := task.ValidateCurrentAttemptInvariant(committed, row.CurrentAttemptID); err != nil {
+		return Task{}, fmt.Errorf("ReleaseTaskOutcome %s %s->%s: %w", params.TaskID, params.ExpectedStatus, params.NewStatus, err)
+	}
+	return row, nil
+}
+
 // FinalizeAttemptInput are the inputs for FinalizeAttempt.
 type FinalizeAttemptInput struct {
 	AttemptID              uuid.UUID

@@ -62,7 +62,7 @@
   | Claim | —（创建新 attempt） | 新 attempt 状态 = `leased` |
   | Heartbeat | `leased`、`running` | 状态不变，仅续租 |
   | Start | `leased` | → `running` |
-  | Complete（无取消意图） | `running`；任务有取消意图时允许 `leased` | → `succeeded`/`failed`/`cancelled` |
+  | Complete（无取消意图） | `running`；任务有取消意图时允许 `leased` | → `succeeded`/`failed`（`outcome=cancelled` 落为 `failed(error_code=cancelled)`）；`failed` 可重试且有剩余次数 → Task `retry_wait` |
   | Cancel acknowledgment（任务 `cancelling` 上的 Complete） | `leased`、`running` | → `cancelled` 或 `failed(kill_failed)` |
   | Reconciler | `leased`、`running` | → `lease_expired` |
 - Task 合法转移：
@@ -82,7 +82,7 @@
   - `termination_result` ∈ {`graceful`,`forced`} → Task/attempt `cancelled`，`termination_confirmed=true`，`execution_cleanup_status='confirmed'`；
   - `termination_result = already_exited` → Task/attempt `cancelled`，`termination_confirmed=true`，`execution_cleanup_status='not_required'`；
   - `termination_result = kill_failed` → Task/attempt `failed(error_code=kill_failed)`，`termination_confirmed=false`，`execution_cleanup_status='failed'`，服务端同时将对应 Daemon 置为 `quarantined`。
-  - 无取消意图的正常 Complete：`outcome=succeeded|cancelled` 或 `failed` 且非 `kill_failed` → `termination_confirmed=true`、`execution_cleanup_status='confirmed'`（若 attempt 从未 Start 则 `'not_required'`）；`outcome=failed` 且可重试且有剩余次数 → Task `retry_wait` 并写入 `attempts.committed_task_status='retry_wait'`。
+  - 无取消意图的正常 Complete：`outcome=succeeded|cancelled` 或 `failed` 且非 `kill_failed` → `termination_confirmed=true`、`execution_cleanup_status='confirmed'`（若 attempt 从未 Start 则 `'not_required'`）；`outcome=failed` 且可重试且有剩余次数 → Task `retry_wait` 并写入 `attempts.committed_task_status='retry_wait'`。无取消意图时 `outcome=cancelled` 因 D1 无 `running → cancelled` 转移而落为 `failed(error_code=cancelled)`（`error_code` 可由上报值覆盖），不得进入 `cancelled`。
 - **`current_attempt_id` 生命周期**：`tasks.current_attempt_id` 仅在 Task 为 `leased`、`running`、`cancelling` 时指向当前 Attempt；`queued`、`retry_wait`、`succeeded`、`failed`、`cancelled` 一律为 NULL。每次释放 Lease（Complete 终结、Complete 进入 `retry_wait`、Reconciler 回收）MUST 在同一事务内同时 `DELETE FROM leases` 与 `UPDATE tasks SET current_attempt_id = NULL`；历史 Attempt 始终保留在 `attempts`，由快照的 `latest_attempt` 暴露。
 - `tasks.version bigint` 每次状态变更 +1，用于快照版本与乐观并发诊断；所有转换在事务内用 `UPDATE tasks ... WHERE id=$1 AND status=$expected AND version=$expectedVersion` CAS，影响 0 行即冲突。
 - 第一版不单设 `failed_attempt` Task 状态：失败决策与 `retry_wait`/`failed` 写在同一个 complete 事务里；`retry_wait → queued` 由 Reconciler 到期 CAS 完成，Claim 只选 `queued`。

@@ -20,6 +20,26 @@ SELECT * FROM leases WHERE attempt_id = $1;
 -- name: LockLeaseByTaskID :one
 SELECT * FROM leases WHERE task_id = $1 FOR UPDATE;
 
+-- name: UpdateLeaseHeartbeat :one
+-- Heartbeat extends an active lease; the WHERE clause repeats the ownership
+-- binding so a concurrently replaced lease can never be renewed.
+UPDATE leases
+SET expires_at = sqlc.arg(expires_at),
+    heartbeat_at = sqlc.arg(heartbeat_at)
+WHERE task_id = sqlc.arg(task_id)
+  AND attempt_id = sqlc.arg(attempt_id)
+  AND owner_daemon_id = sqlc.arg(owner_daemon_id)
+  AND epoch = sqlc.arg(epoch)
+RETURNING *;
+
+-- name: ListExpiredLeaseCandidates :many
+-- Reconciler candidate selection is lock-free; each candidate is rechecked
+-- after all row locks are held (design D6/D10).
+SELECT task_id FROM leases
+WHERE expires_at <= clock_timestamp()
+ORDER BY task_id
+LIMIT sqlc.arg(limit_count);
+
 -- name: DeleteLeaseByTaskID :one
 DELETE FROM leases WHERE task_id = $1
 RETURNING *;

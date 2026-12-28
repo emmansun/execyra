@@ -10,9 +10,9 @@
 //  6. VerifyQuotaInvariants (REPEATABLE READ READ ONLY snapshot, fail fast)
 //  7. VerifyLeaseKeyInvariants (fail fast)
 //  8. bootstrap tokens (hash-only)
-//  9. reconciler goroutine (placeholder in batch 1)
+//  9. reconciler goroutine (ReconcileOnce loop when enabled)
 //
-// 10. HTTP server (placeholder in batch 1)
+// 10. HTTP server (placeholder)
 //
 // Logs are JSON via log/slog and never contain tokens, secrets, instructions
 // or database credentials.
@@ -41,6 +41,7 @@ import (
 	"github.com/emmansun/execyra/internal/config"
 	"github.com/emmansun/execyra/internal/scheduler"
 	"github.com/emmansun/execyra/internal/store"
+	"github.com/emmansun/execyra/internal/task"
 	"github.com/emmansun/execyra/migrations"
 )
 
@@ -161,7 +162,11 @@ func run(ctx context.Context, args, environ []string, logOut io.Writer) error {
 	logger.Info("startup checks passed", "bootstrap_daemon_tokens", len(daemonTokens))
 
 	if cfg.ReconcilerEnabled {
-		scheduler.StartPlaceholderLoop(ctx, cfg.ReconcilerInterval, logger)
+		reconciler := &scheduler.Reconciler{
+			DB:     pool,
+			Jitter: task.NewSeededJitter(time.Now().UnixNano()),
+		}
+		scheduler.StartReconcilerLoop(ctx, reconciler, cfg.ReconcilerInterval, logger)
 	}
 
 	server := &http.Server{

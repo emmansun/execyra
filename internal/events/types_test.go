@@ -775,11 +775,11 @@ func TestPayloadValidationRejectsInvalidFields(t *testing.T) {
 			"execution_cleanup_status",
 		},
 		{
-			"cancelled cancelling wrong outcome",
+			"cancelled cancelling invalid outcome",
 			events.KindTaskCancelled,
 			events.TaskCancelledPayload{
 				BasePayload: base, AttemptID: attempt, AttemptNo: 1, AttemptStatus: "cancelled",
-				FromStatus: "cancelling", ToStatus: "cancelled", Outcome: "succeeded",
+				FromStatus: "cancelling", ToStatus: "cancelled", Outcome: "bogus",
 				TerminationResult: "graceful", TerminationConfirmed: &confirmed,
 				ExecutionCleanupStatus: "confirmed",
 			},
@@ -914,5 +914,32 @@ func TestMarshalAcceptsPositiveJitter(t *testing.T) {
 	}
 	if obj["termination_confirmed"] != false {
 		t.Errorf("termination_confirmed = %v, want false", obj["termination_confirmed"])
+	}
+}
+
+func TestMarshalCancelledPayloadRecordsOriginalOutcome(t *testing.T) {
+	t.Parallel()
+
+	taskID := uuid.New()
+	attemptID := uuid.New()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	confirmed := true
+	payload := events.TaskCancelledPayload{
+		BasePayload: events.NewBasePayload(taskID, now),
+		AttemptID:   attemptID.String(), AttemptNo: 1, DaemonID: "daemon-1",
+		FromStatus: "cancelling", ToStatus: "cancelled", AttemptStatus: "cancelled",
+		Outcome: "succeeded", TerminationResult: "forced", TerminationConfirmed: &confirmed,
+		ExecutionCleanupStatus: "confirmed",
+	}
+	data, err := events.Marshal(events.KindTaskCancelled, payload)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if obj["outcome"] != "succeeded" {
+		t.Errorf("outcome = %v, want succeeded", obj["outcome"])
 	}
 }

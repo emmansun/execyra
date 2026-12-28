@@ -14,6 +14,9 @@ SELECT * FROM tasks WHERE id = $1;
 -- name: LockTaskByID :one
 SELECT * FROM tasks WHERE id = $1 FOR UPDATE;
 
+-- name: LockTaskByIDSkipLocked :one
+SELECT * FROM tasks WHERE id = $1 FOR UPDATE SKIP LOCKED;
+
 -- name: LockNextQueuedTask :one
 SELECT * FROM tasks
 WHERE status = 'queued'
@@ -75,3 +78,29 @@ WHERE id = sqlc.arg(id)
   AND status = sqlc.arg(expected_status)
   AND version = sqlc.arg(expected_version)
 RETURNING *;
+
+-- name: CASReleaseTask :one
+-- Releases the current attempt: non-active target status, NULL
+-- current_attempt_id, optional error_code and next_run_at, version+1. The
+-- expected current_attempt_id is part of the CAS predicate so a stale attempt
+-- can never release a newer attempt's task.
+UPDATE tasks
+SET status = sqlc.arg(new_status),
+    current_attempt_id = NULL,
+    error_code = sqlc.narg(error_code),
+    next_run_at = COALESCE(sqlc.narg(next_run_at), next_run_at),
+    version = version + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)
+  AND status = sqlc.arg(expected_status)
+  AND version = sqlc.arg(expected_version)
+  AND current_attempt_id = sqlc.arg(expected_attempt_id)
+RETURNING *;
+
+-- name: ListDueRetryWaitTaskIDs :many
+-- Reconciler promotes due retry_wait tasks back to queued (design D6).
+SELECT id FROM tasks
+WHERE status = 'retry_wait'
+  AND next_run_at <= clock_timestamp()
+ORDER BY next_run_at ASC, id ASC
+LIMIT sqlc.arg(limit_count);

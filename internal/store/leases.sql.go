@@ -147,12 +147,86 @@ func (q *Queries) ListDistinctLeaseKeyVersions(ctx context.Context) ([]int32, er
 	return items, nil
 }
 
+const listExpiredLeaseCandidates = `-- name: ListExpiredLeaseCandidates :many
+SELECT task_id FROM leases
+WHERE expires_at <= clock_timestamp()
+ORDER BY task_id
+LIMIT $1
+`
+
+// Reconciler candidate selection is lock-free; each candidate is rechecked
+// after all row locks are held (design D6/D10).
+func (q *Queries) ListExpiredLeaseCandidates(ctx context.Context, limitCount int32) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listExpiredLeaseCandidates, limitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var task_id uuid.UUID
+		if err := rows.Scan(&task_id); err != nil {
+			return nil, err
+		}
+		items = append(items, task_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockLeaseByTaskID = `-- name: LockLeaseByTaskID :one
 SELECT task_id, attempt_id, owner_daemon_id, epoch, token_hash, key_version, expires_at, heartbeat_at FROM leases WHERE task_id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockLeaseByTaskID(ctx context.Context, taskID uuid.UUID) (Lease, error) {
 	row := q.db.QueryRow(ctx, lockLeaseByTaskID, taskID)
+	var i Lease
+	err := row.Scan(
+		&i.TaskID,
+		&i.AttemptID,
+		&i.OwnerDaemonID,
+		&i.Epoch,
+		&i.TokenHash,
+		&i.KeyVersion,
+		&i.ExpiresAt,
+		&i.HeartbeatAt,
+	)
+	return i, err
+}
+
+const updateLeaseHeartbeat = `-- name: UpdateLeaseHeartbeat :one
+UPDATE leases
+SET expires_at = $1,
+    heartbeat_at = $2
+WHERE task_id = $3
+  AND attempt_id = $4
+  AND owner_daemon_id = $5
+  AND epoch = $6
+RETURNING task_id, attempt_id, owner_daemon_id, epoch, token_hash, key_version, expires_at, heartbeat_at
+`
+
+type UpdateLeaseHeartbeatParams struct {
+	ExpiresAt     pgtype.Timestamptz
+	HeartbeatAt   pgtype.Timestamptz
+	TaskID        uuid.UUID
+	AttemptID     uuid.UUID
+	OwnerDaemonID string
+	Epoch         int64
+}
+
+// Heartbeat extends an active lease; the WHERE clause repeats the ownership
+// binding so a concurrently replaced lease can never be renewed.
+func (q *Queries) UpdateLeaseHeartbeat(ctx context.Context, arg UpdateLeaseHeartbeatParams) (Lease, error) {
+	row := q.db.QueryRow(ctx, updateLeaseHeartbeat,
+		arg.ExpiresAt,
+		arg.HeartbeatAt,
+		arg.TaskID,
+		arg.AttemptID,
+		arg.OwnerDaemonID,
+		arg.Epoch,
+	)
 	var i Lease
 	err := row.Scan(
 		&i.TaskID,

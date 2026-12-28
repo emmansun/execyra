@@ -29,6 +29,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/emmansun/execyra/internal/store"
 	"github.com/emmansun/execyra/migrations"
 )
 
@@ -232,6 +233,25 @@ func (db *DB) Conn(t *testing.T) *pgx.Conn {
 		_ = conn.Close(closeCtx)
 	})
 	return conn
+}
+
+// AssertQuotaInvariants asserts that every managed quota scope has in_use
+// equal to its persisted quota_reservations count (task 5.8 integration
+// assertion helper).
+func (db *DB) AssertQuotaInvariants(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if err := store.VerifyQuotaInvariants(ctx, db.Pool); err != nil {
+		t.Fatalf("VerifyQuotaInvariants: %v", err)
+	}
+}
+
+// AssertLeaseKeyInvariants asserts that every active lease references a
+// configured key version (task 5.8 integration assertion helper).
+func (db *DB) AssertLeaseKeyInvariants(t *testing.T, ctx context.Context, secrets map[int][]byte) {
+	t.Helper()
+	if err := store.VerifyLeaseKeyInvariants(ctx, db.Pool, secrets); err != nil {
+		t.Fatalf("VerifyLeaseKeyInvariants: %v", err)
+	}
 }
 
 func startContainer(ctx context.Context) (testcontainers.Container, string, error) {

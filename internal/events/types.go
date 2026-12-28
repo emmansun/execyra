@@ -462,13 +462,11 @@ func (p TaskCancelledPayload) Validate() error {
 	if p.AttemptStatus != string(task.AttemptCancelled) {
 		return fmt.Errorf("attempt_status must be %q, got %q", task.AttemptCancelled, p.AttemptStatus)
 	}
-	if p.Outcome != "" {
-		if err := validateOptionalOutcome("outcome", p.Outcome); err != nil {
-			return err
-		}
-		if p.Outcome != string(task.OutcomeCancelled) {
-			return fmt.Errorf("outcome must be %q when present, got %q", task.OutcomeCancelled, p.Outcome)
-		}
+	// outcome records the originally reported outcome even when cancellation
+	// intent overrides it (e.g. succeeded reported on a cancelling task), so
+	// only its enum validity is required.
+	if err := validateOptionalOutcome("outcome", p.Outcome); err != nil {
+		return err
 	}
 	// Cleanup syntax is checked before the cross-field requirements so a bad
 	// enum value is always reported as such.
