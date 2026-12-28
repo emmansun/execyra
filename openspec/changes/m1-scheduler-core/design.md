@@ -256,7 +256,8 @@
 ### D14 测试工具与新增用例
 
 - `testkit/fakedaemon`：支持调用注册端点、设置/复用/切换 `incarnation_id`（旧 incarnation 操作断言 409 `STALE_INCARNATION`）、伪造与认证身份不符的 `daemon_id`（断言 403 `DAEMON_IDENTITY_MISMATCH`）、以旧 `request_id` 在 lease 被重分配后重放（断言 409 `CLAIM_EXPIRED` 且不产生新 attempt）、Claim 成功但未 Start 前的重放（`leased` 状态）、提交带 `termination_result` 的 Complete、读取并断言 `result_fingerprint` 与 Complete 重放信封。
-- `testkit/pg`：testcontainers-go 固定镜像、空库起步执行全部迁移、随机端口、每测试隔离；提供独立连接持锁辅助以制造 `clock_timestamp()` 到期边界锁等待（RH-M1-024）、配额 limit 动态调整（含降到低于 `in_use`）辅助与 Register/Claim 并发驱动辅助；多进程 harness 以 re-exec 启动 K 个独立 `execyra-api` 进程；竞争轮次与 seed 环境变量化。
+- `testkit/pg`：testcontainers-go 固定镜像、空库起步执行全部迁移、随机端口、每测试隔离；提供独立连接持锁辅助以制造 `clock_timestamp()` 到期边界锁等待（RH-M1-024）、配额 limit 动态调整（含降到低于 `in_use`）辅助与 Register/Claim 并发驱动辅助；多进程 harness 以独立进程方式启动 K 个独立 `execyra-api` 进程（见下方“测试夹具进程启动方式”）；竞争轮次与 seed 环境变量化。
+- **测试夹具进程启动方式（实现修订）**：多进程 harness 不采用 test-binary re-exec 技巧，而是“构建一次真实 `execyra-api` 二进制后 exec K 个独立进程”的等效实现：每个进程独立连接池、随机监听地址，共享相同 `LEASE_SECRET*` 与 `LEASE_KEY_VERSION`。`internal/testkit/cluster` 支持通过 `EXECYRA_API_BIN` 指定预构建二进制；CI 应以该变量固化二进制，避免运行时 `go build` 与共享缓存争用。语义上仍满足 spec 对“K 个独立进程”的全部要求。
 - **新增 M1 用例**（与既有 RH 编号并列写入 test/integration）：
   - `RH-M1-015` Claim 已提交但 HTTP 响应丢失 → 同 request_id 重放获得原 Attempt（同 attempt_id/epoch/token），不产生重复。
   - `RH-M1-016` Claim 重放在 Lease 被重分配之后 → 旧请求返回 409 `CLAIM_EXPIRED`（已终结则 409 `CLAIM_SETTLED`），永不获得所有权、永不创建新 Attempt。

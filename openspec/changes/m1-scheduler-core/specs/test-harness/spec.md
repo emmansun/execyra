@@ -39,7 +39,7 @@
 - **THEN** 该次调用内完成回收并返回处理计数，无需等待后台定时循环
 
 ### Requirement: PostgreSQL 集成测试夹具与多进程竞争驱动
-系统 SHALL 提供基于 `testcontainers-go` 的 PostgreSQL 集成夹具：固定镜像版本、从**空库**自动执行全部 goose 迁移、提供每个测试独立的清理（truncate/独立 schema）与随机可用端口；并 MUST 提供多进程 harness 以 re-exec 方式启动 K 个独立 `execyra-api` 进程（每进程独立连接池、随机监听地址，共享相同 `LEASE_SECRET*` 与 `LEASE_KEY_VERSION`）供竞争用例经 HTTP 驱动，覆盖"go test -race 不替代多进程数据库竞争测试"的要求；竞争用例 MUST 支持通过环境变量设置重复轮次并记录随机种子。夹具 MUST 提供独立连接持锁辅助，用于在 `expires_at` 之后才释放行锁以验证 `clock_timestamp()` 语义（RH-M1-024），以及配额策略修改（含将 limit 降低到低于 `in_use`）、Register/Claim 并发竞争与重启用例构造辅助。
+系统 SHALL 提供基于 `testcontainers-go` 的 PostgreSQL 集成夹具：固定镜像版本、从**空库**自动执行全部 goose 迁移、提供每个测试独立的清理（truncate/独立 schema）与随机可用端口；并 MUST 提供多进程 harness 以独立进程方式启动 K 个独立 `execyra-api` 进程（re-exec 或 exec 构建出的真实二进制，CI 可用 `EXECYRA_API_BIN` 固化预构建二进制；每进程独立连接池、随机监听地址，共享相同 `LEASE_SECRET*` 与 `LEASE_KEY_VERSION`）供竞争用例经 HTTP 驱动，覆盖"go test -race 不替代多进程数据库竞争测试"的要求；竞争用例 MUST 支持通过环境变量设置重复轮次并记录随机种子。夹具 MUST 提供独立连接持锁辅助，用于在 `expires_at` 之后才释放行锁以验证 `clock_timestamp()` 语义（RH-M1-024），以及配额策略修改（含将 limit 降低到低于 `in_use`）、Register/Claim 并发竞争与重启用例构造辅助。
 
 #### Scenario: 集成测试可重复运行
 - **WHEN** 连续运行同一集成测试多次

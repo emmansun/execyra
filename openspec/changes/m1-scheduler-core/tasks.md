@@ -55,10 +55,10 @@
 
 ## 7. 测试夹具（spec: test-harness）
 
-- [ ] 7.1 实现 `internal/testkit/pg`：testcontainers-go PostgreSQL 固定镜像、自动 goose 迁移、每测试独立 schema/truncate 清理、随机端口、独立连接持锁辅助（制造 `clock_timestamp()` 到期边界锁等待）、配额策略修改（含将 limit 降至低于 `in_use`）、Register/Claim 并发屏障与重启构造辅助，含自检测试
-- [ ] 7.2 实现 `internal/testkit/fakedaemon`：HTTP 客户端封装（注册端点与可设置/复用/切换 incarnation_id、以当前/旧 incarnation 发起请求、Claim 可指定/复用 request_id、可伪造 daemon_id、可在 Claim 后未 Start 时重放、Heartbeat 可暂停恢复、Start、Complete 可重复/乱序/带 `termination_result`、可在回收后以旧 token 发送迟到 Complete 断言 409 `STALE_LEASE` 并解析结果信封、记录请求响应、可配置本地时钟偏移且不参与判定、可断言 409 重放与冲突类响应），含自检测试
-- [ ] 7.3 实现多进程 harness：re-exec 启动 K 个独立 `execyra-api` 进程（随机端口、独立连接池、共享相同 `LEASE_SECRET*` 与 `LEASE_KEY_VERSION`），提供 `StartCluster(n)` 与清理，含自检测试
-- [ ] 7.4 实现竞争测试驱动辅助：barrier 同步、轮次与 seed 环境变量读取（默认 20 轮，重度模式 100/1000）、结构化结果输出（case_id/seed/result/assertions，并分别标注"至多一个权威 Lease = M1 已验证"与"至多一个运行中 Agent 进程 = M2 目标"）
+- [x] 7.1 实现 `internal/testkit/pg`：testcontainers-go PostgreSQL 固定镜像、自动 goose 迁移、每测试独立 schema/truncate 清理、随机端口、独立连接持锁辅助（制造 `clock_timestamp()` 到期边界锁等待）、配额策略修改（含将 limit 降至低于 `in_use`）、Register/Claim 并发屏障与重启构造辅助，含自检测试（注：重启构造辅助落在 `internal/testkit/pgapi.Restart`/`RestartWithConfig` 与 `internal/testkit/cluster.RestartNode`/`Restart`）
+- [x] 7.2 实现 `internal/testkit/fakedaemon`：HTTP 客户端封装（注册端点与可设置/复用/切换 incarnation_id、以当前/旧 incarnation 发起请求、Claim 可指定/复用 request_id、可伪造 daemon_id、可在 Claim 后未 Start 时重放、Heartbeat 可暂停恢复、Start、Complete 可重复/乱序/带 `termination_result`、可在回收后以旧 token 发送迟到 Complete 断言 409 `STALE_LEASE` 并解析结果信封、记录请求响应、可配置本地时钟偏移且不参与判定、可断言 409 重放与冲突类响应），含自检测试
+- [x] 7.3 实现多进程 harness：re-exec 启动 K 个独立 `execyra-api` 进程（随机端口、独立连接池、共享相同 `LEASE_SECRET*` 与 `LEASE_KEY_VERSION`），提供 `StartCluster(n)` 与清理，含自检测试（注：等效实现为运行时构建真实 `execyra-api` 二进制后 exec K 个独立进程，可用 `EXECYRA_API_BIN` 指定预构建二进制，CI 应固化该变量）
+- [x] 7.4 实现竞争测试驱动辅助：barrier 同步、轮次与 seed 环境变量读取（默认 20 轮，重度模式 100/1000）、结构化结果输出（case_id/seed/result/assertions，并分别标注"至多一个权威 Lease = M1 已验证"与"至多一个运行中 Agent 进程 = M2 目标"）
 
 ## 8. 集成测试（test/integration，按 RH 编号）
 
