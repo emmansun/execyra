@@ -76,7 +76,7 @@ func setupActiveLease(t *testing.T, ctx context.Context, db *pg.DB) (uuid.UUID, 
 		t.Fatalf("setup current_attempt_id = %+v, want %s", row.CurrentAttemptID, attemptID)
 	}
 	expires := time.Now().UTC().Add(time.Minute)
-	if _, err := store.New(tx).UpsertLease(ctx, store.UpsertLeaseParams{
+	if _, err := store.New(tx).InsertLease(ctx, store.InsertLeaseParams{
 		TaskID:        taskID,
 		AttemptID:     attemptID,
 		OwnerDaemonID: "daemon-1",

@@ -73,6 +73,56 @@ func (q *Queries) GetLeaseByTaskID(ctx context.Context, taskID uuid.UUID) (Lease
 	return i, err
 }
 
+const insertLease = `-- name: InsertLease :one
+INSERT INTO leases (
+    task_id, attempt_id, owner_daemon_id, epoch,
+    token_hash, key_version, expires_at, heartbeat_at
+) VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7, $8
+)
+RETURNING task_id, attempt_id, owner_daemon_id, epoch, token_hash, key_version, expires_at, heartbeat_at
+`
+
+type InsertLeaseParams struct {
+	TaskID        uuid.UUID
+	AttemptID     uuid.UUID
+	OwnerDaemonID string
+	Epoch         int64
+	TokenHash     []byte
+	KeyVersion    int32
+	ExpiresAt     pgtype.Timestamptz
+	HeartbeatAt   pgtype.Timestamptz
+}
+
+// Claim inserts the lease row for a queued task (which must not already own a
+// lease). A plain INSERT keeps a duplicate key a 23505 signal that maps to
+// INTERNAL instead of silently updating an existing lease row.
+func (q *Queries) InsertLease(ctx context.Context, arg InsertLeaseParams) (Lease, error) {
+	row := q.db.QueryRow(ctx, insertLease,
+		arg.TaskID,
+		arg.AttemptID,
+		arg.OwnerDaemonID,
+		arg.Epoch,
+		arg.TokenHash,
+		arg.KeyVersion,
+		arg.ExpiresAt,
+		arg.HeartbeatAt,
+	)
+	var i Lease
+	err := row.Scan(
+		&i.TaskID,
+		&i.AttemptID,
+		&i.OwnerDaemonID,
+		&i.Epoch,
+		&i.TokenHash,
+		&i.KeyVersion,
+		&i.ExpiresAt,
+		&i.HeartbeatAt,
+	)
+	return i, err
+}
+
 const listDistinctLeaseKeyVersions = `-- name: ListDistinctLeaseKeyVersions :many
 SELECT DISTINCT key_version FROM leases ORDER BY key_version
 `
@@ -103,61 +153,6 @@ SELECT task_id, attempt_id, owner_daemon_id, epoch, token_hash, key_version, exp
 
 func (q *Queries) LockLeaseByTaskID(ctx context.Context, taskID uuid.UUID) (Lease, error) {
 	row := q.db.QueryRow(ctx, lockLeaseByTaskID, taskID)
-	var i Lease
-	err := row.Scan(
-		&i.TaskID,
-		&i.AttemptID,
-		&i.OwnerDaemonID,
-		&i.Epoch,
-		&i.TokenHash,
-		&i.KeyVersion,
-		&i.ExpiresAt,
-		&i.HeartbeatAt,
-	)
-	return i, err
-}
-
-const upsertLease = `-- name: UpsertLease :one
-INSERT INTO leases (
-    task_id, attempt_id, owner_daemon_id, epoch,
-    token_hash, key_version, expires_at, heartbeat_at
-) VALUES (
-    $1, $2, $3, $4,
-    $5, $6, $7, $8
-)
-ON CONFLICT (task_id) DO UPDATE
-SET attempt_id = EXCLUDED.attempt_id,
-    owner_daemon_id = EXCLUDED.owner_daemon_id,
-    epoch = EXCLUDED.epoch,
-    token_hash = EXCLUDED.token_hash,
-    key_version = EXCLUDED.key_version,
-    expires_at = EXCLUDED.expires_at,
-    heartbeat_at = EXCLUDED.heartbeat_at
-RETURNING task_id, attempt_id, owner_daemon_id, epoch, token_hash, key_version, expires_at, heartbeat_at
-`
-
-type UpsertLeaseParams struct {
-	TaskID        uuid.UUID
-	AttemptID     uuid.UUID
-	OwnerDaemonID string
-	Epoch         int64
-	TokenHash     []byte
-	KeyVersion    int32
-	ExpiresAt     pgtype.Timestamptz
-	HeartbeatAt   pgtype.Timestamptz
-}
-
-func (q *Queries) UpsertLease(ctx context.Context, arg UpsertLeaseParams) (Lease, error) {
-	row := q.db.QueryRow(ctx, upsertLease,
-		arg.TaskID,
-		arg.AttemptID,
-		arg.OwnerDaemonID,
-		arg.Epoch,
-		arg.TokenHash,
-		arg.KeyVersion,
-		arg.ExpiresAt,
-		arg.HeartbeatAt,
-	)
 	var i Lease
 	err := row.Scan(
 		&i.TaskID,

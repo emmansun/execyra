@@ -97,6 +97,43 @@ func (q *Queries) LockDaemonByID(ctx context.Context, id string) (Daemon, error)
 	return i, err
 }
 
+const refreshDaemonRegistration = `-- name: RefreshDaemonRegistration :one
+UPDATE daemons
+SET version = $1,
+    capabilities = $2,
+    last_seen_at = $3
+WHERE id = $4
+RETURNING id, version, capabilities, current_incarnation_id, status, last_seen_at, registered_at, created_at
+`
+
+type RefreshDaemonRegistrationParams struct {
+	Version      string
+	Capabilities []byte
+	LastSeenAt   pgtype.Timestamptz
+	ID           string
+}
+
+func (q *Queries) RefreshDaemonRegistration(ctx context.Context, arg RefreshDaemonRegistrationParams) (Daemon, error) {
+	row := q.db.QueryRow(ctx, refreshDaemonRegistration,
+		arg.Version,
+		arg.Capabilities,
+		arg.LastSeenAt,
+		arg.ID,
+	)
+	var i Daemon
+	err := row.Scan(
+		&i.ID,
+		&i.Version,
+		&i.Capabilities,
+		&i.CurrentIncarnationID,
+		&i.Status,
+		&i.LastSeenAt,
+		&i.RegisteredAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const updateDaemonLastSeen = `-- name: UpdateDaemonLastSeen :exec
 UPDATE daemons
 SET last_seen_at = $1

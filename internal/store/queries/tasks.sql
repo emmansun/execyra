@@ -27,6 +27,16 @@ ORDER BY priority DESC, created_at ASC
 FOR UPDATE SKIP LOCKED
 LIMIT 1;
 
+-- name: LockNextClaimableTask :one
+SELECT * FROM tasks
+WHERE status = 'queued'
+  AND next_run_at <= clock_timestamp()
+  AND cancel_requested_at IS NULL
+  AND provider = ANY(sqlc.arg(providers)::text[])
+ORDER BY priority DESC, created_at ASC
+FOR UPDATE SKIP LOCKED
+LIMIT 1;
+
 -- name: ListTasks :many
 SELECT * FROM tasks
 ORDER BY created_at DESC, id DESC

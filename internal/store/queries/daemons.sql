@@ -19,6 +19,14 @@ SET version = sqlc.arg(version),
 WHERE id = sqlc.arg(id)
 RETURNING *;
 
+-- name: RefreshDaemonRegistration :one
+UPDATE daemons
+SET version = sqlc.arg(version),
+    capabilities = sqlc.arg(capabilities),
+    last_seen_at = sqlc.arg(last_seen_at)
+WHERE id = sqlc.arg(id)
+RETURNING *;
+
 -- name: UpdateDaemonLastSeen :exec
 UPDATE daemons
 SET last_seen_at = sqlc.arg(last_seen_at)

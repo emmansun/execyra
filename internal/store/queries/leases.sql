@@ -1,4 +1,7 @@
--- name: UpsertLease :one
+-- name: InsertLease :one
+-- Claim inserts the lease row for a queued task (which must not already own a
+-- lease). A plain INSERT keeps a duplicate key a 23505 signal that maps to
+-- INTERNAL instead of silently updating an existing lease row.
 INSERT INTO leases (
     task_id, attempt_id, owner_daemon_id, epoch,
     token_hash, key_version, expires_at, heartbeat_at
@@ -6,14 +9,6 @@ INSERT INTO leases (
     $1, $2, $3, $4,
     $5, $6, $7, $8
 )
-ON CONFLICT (task_id) DO UPDATE
-SET attempt_id = EXCLUDED.attempt_id,
-    owner_daemon_id = EXCLUDED.owner_daemon_id,
-    epoch = EXCLUDED.epoch,
-    token_hash = EXCLUDED.token_hash,
-    key_version = EXCLUDED.key_version,
-    expires_at = EXCLUDED.expires_at,
-    heartbeat_at = EXCLUDED.heartbeat_at
 RETURNING *;
 
 -- name: GetLeaseByTaskID :one

@@ -11,6 +11,15 @@ import (
 	"github.com/google/uuid"
 )
 
+const acquireClaimAdvisoryLock = `-- name: AcquireClaimAdvisoryLock :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
+`
+
+func (q *Queries) AcquireClaimAdvisoryLock(ctx context.Context, lockKey string) error {
+	_, err := q.db.Exec(ctx, acquireClaimAdvisoryLock, lockKey)
+	return err
+}
+
 const getClaimRequest = `-- name: GetClaimRequest :one
 SELECT daemon_id, request_id, request_hash, incarnation_id, task_id, attempt_id, fencing_epoch, created_at FROM claim_requests
 WHERE daemon_id = $1 AND request_id = $2

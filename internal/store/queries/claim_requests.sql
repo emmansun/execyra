@@ -1,3 +1,6 @@
+-- name: AcquireClaimAdvisoryLock :exec
+SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg(lock_key)::text, 0));    
+
 -- name: InsertClaimRequest :exec
 INSERT INTO claim_requests (
     daemon_id, request_id, request_hash, incarnation_id,

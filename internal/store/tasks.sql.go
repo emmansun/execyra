@@ -278,6 +278,43 @@ func (q *Queries) ListTasks(ctx context.Context, limitCount int32) ([]Task, erro
 	return items, nil
 }
 
+const lockNextClaimableTask = `-- name: LockNextClaimableTask :one
+SELECT id, provider, repo_url, ref, instruction, instruction_sha256, status, priority, max_attempts, next_run_at, current_attempt_id, fencing_epoch, version, cancel_requested_at, error_code, event_seq, created_at, updated_at FROM tasks
+WHERE status = 'queued'
+  AND next_run_at <= clock_timestamp()
+  AND cancel_requested_at IS NULL
+  AND provider = ANY($1::text[])
+ORDER BY priority DESC, created_at ASC
+FOR UPDATE SKIP LOCKED
+LIMIT 1
+`
+
+func (q *Queries) LockNextClaimableTask(ctx context.Context, providers []string) (Task, error) {
+	row := q.db.QueryRow(ctx, lockNextClaimableTask, providers)
+	var i Task
+	err := row.Scan(
+		&i.ID,
+		&i.Provider,
+		&i.RepoUrl,
+		&i.Ref,
+		&i.Instruction,
+		&i.InstructionSha256,
+		&i.Status,
+		&i.Priority,
+		&i.MaxAttempts,
+		&i.NextRunAt,
+		&i.CurrentAttemptID,
+		&i.FencingEpoch,
+		&i.Version,
+		&i.CancelRequestedAt,
+		&i.ErrorCode,
+		&i.EventSeq,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const lockNextQueuedTask = `-- name: LockNextQueuedTask :one
 SELECT id, provider, repo_url, ref, instruction, instruction_sha256, status, priority, max_attempts, next_run_at, current_attempt_id, fencing_epoch, version, cancel_requested_at, error_code, event_seq, created_at, updated_at FROM tasks
 WHERE status = 'queued'
