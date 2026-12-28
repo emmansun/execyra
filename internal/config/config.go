@@ -54,6 +54,11 @@ type Config struct {
 	DatabaseURL string
 	ListenAddr  string
 
+	// TLSCertFile and TLSKeyFile enable TLS on the HTTP listener. They must
+	// be configured together; non-local listen addresses require TLS.
+	TLSCertFile string
+	TLSKeyFile  string
+
 	// LeaseSecrets maps key_version to the HMAC secret bytes. It contains the
 	// current version and, when configured, the previous version for rotation.
 	LeaseSecrets           map[int][]byte
@@ -123,6 +128,13 @@ func Load(args []string, environ []string) (*Config, error) {
 	}
 	if err := validateListenAddr(cfg.ListenAddr); err != nil {
 		return nil, err
+	}
+
+	// TLS certificate/key files.
+	cfg.TLSCertFile, _ = envString(env, "EXECYRA_TLS_CERT_FILE")
+	cfg.TLSKeyFile, _ = envString(env, "EXECYRA_TLS_KEY_FILE")
+	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
+		return nil, errors.New("EXECYRA_TLS_CERT_FILE and EXECYRA_TLS_KEY_FILE must be set together")
 	}
 
 	// Lease secrets and key versions.

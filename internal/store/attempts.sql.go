@@ -170,6 +170,40 @@ func (q *Queries) GetAttemptByID(ctx context.Context, id uuid.UUID) (Attempt, er
 	return i, err
 }
 
+const getLatestAttemptByTaskID = `-- name: GetLatestAttemptByTaskID :one
+SELECT id, task_id, attempt_no, daemon_id, incarnation_id, lease_token_hash, lease_key_version, fence_epoch, status, started_at, finished_at, exit_code, error_code, termination_result, termination_confirmed, execution_cleanup_status, result_fingerprint, committed_task_status, created_at FROM attempts
+WHERE task_id = $1
+ORDER BY attempt_no DESC
+LIMIT 1
+`
+
+func (q *Queries) GetLatestAttemptByTaskID(ctx context.Context, taskID uuid.UUID) (Attempt, error) {
+	row := q.db.QueryRow(ctx, getLatestAttemptByTaskID, taskID)
+	var i Attempt
+	err := row.Scan(
+		&i.ID,
+		&i.TaskID,
+		&i.AttemptNo,
+		&i.DaemonID,
+		&i.IncarnationID,
+		&i.LeaseTokenHash,
+		&i.LeaseKeyVersion,
+		&i.FenceEpoch,
+		&i.Status,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.ExitCode,
+		&i.ErrorCode,
+		&i.TerminationResult,
+		&i.TerminationConfirmed,
+		&i.ExecutionCleanupStatus,
+		&i.ResultFingerprint,
+		&i.CommittedTaskStatus,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getMaxAttemptNoForTask = `-- name: GetMaxAttemptNoForTask :one
 SELECT COALESCE(MAX(attempt_no), 0)::int AS max_attempt_no
 FROM attempts

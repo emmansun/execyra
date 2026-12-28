@@ -22,6 +22,8 @@ const (
 	CodeTerminationResultRequired = "TERMINATION_RESULT_REQUIRED"
 	CodeInvalidOutcome            = "INVALID_OUTCOME"
 	CodeInvalidTerminationResult  = "INVALID_TERMINATION_RESULT"
+	CodeIdempotencyConflict       = "IDEMPOTENCY_CONFLICT"
+	CodeTaskNotFound              = "TASK_NOT_FOUND"
 	CodeTXConflictRetryExhausted  = "TX_CONFLICT_RETRY_EXHAUSTED"
 	CodeInternal                  = "INTERNAL"
 	CodeInvalidRequest            = "INVALID_REQUEST"

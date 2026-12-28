@@ -12,6 +12,27 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteExpiredIdempotencyKey = `-- name: DeleteExpiredIdempotencyKey :execrows
+DELETE FROM idempotency_keys
+WHERE principal = $1
+  AND key = $2
+  AND expires_at <= $3
+`
+
+type DeleteExpiredIdempotencyKeyParams struct {
+	Principal string
+	Key       string
+	NowTime   pgtype.Timestamptz
+}
+
+func (q *Queries) DeleteExpiredIdempotencyKey(ctx context.Context, arg DeleteExpiredIdempotencyKeyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredIdempotencyKey, arg.Principal, arg.Key, arg.NowTime)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteExpiredIdempotencyKeys = `-- name: DeleteExpiredIdempotencyKeys :execrows
 DELETE FROM idempotency_keys
 WHERE expires_at <= now()

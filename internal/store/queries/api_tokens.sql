@@ -28,5 +28,11 @@ VALUES ($1, $2, $3, $4, $5, $6);
 -- name: GetAPITokenByHash :one
 SELECT * FROM api_tokens WHERE token_hash = $1;
 
+-- name: GetActiveAPITokenByHash :one
+SELECT * FROM api_tokens
+WHERE token_hash = $1
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > clock_timestamp());
+
 -- name: ListAPITokens :many
 SELECT * FROM api_tokens ORDER BY created_at ASC, id ASC;

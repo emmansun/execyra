@@ -19,6 +19,12 @@ SELECT * FROM attempts
 WHERE task_id = $1
 ORDER BY attempt_no DESC;
 
+-- name: GetLatestAttemptByTaskID :one
+SELECT * FROM attempts
+WHERE task_id = $1
+ORDER BY attempt_no DESC
+LIMIT 1;
+
 -- name: GetMaxAttemptNoForTask :one
 SELECT COALESCE(MAX(attempt_no), 0)::int AS max_attempt_no
 FROM attempts

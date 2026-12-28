@@ -370,6 +370,77 @@ func (q *Queries) ListTasks(ctx context.Context, limitCount int32) ([]Task, erro
 	return items, nil
 }
 
+const listTasksFiltered = `-- name: ListTasksFiltered :many
+SELECT id, provider, repo_url, ref, instruction, instruction_sha256, status, priority, max_attempts, next_run_at, current_attempt_id, fencing_epoch, version, cancel_requested_at, error_code, event_seq, created_at, updated_at FROM tasks
+WHERE ($1::text IS NULL OR status = $1::text)
+  AND ($2::text IS NULL OR provider = $2::text)
+  AND ($3::timestamptz IS NULL OR created_at > $3::timestamptz)
+  AND (
+      $4::timestamptz IS NULL
+      OR created_at < $4::timestamptz
+      OR (created_at = $4::timestamptz AND id < $5::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT $6
+`
+
+type ListTasksFilteredParams struct {
+	Status          pgtype.Text
+	Provider        pgtype.Text
+	CreatedAfter    pgtype.Timestamptz
+	CursorCreatedAt pgtype.Timestamptz
+	CursorID        uuid.NullUUID
+	LimitCount      int32
+}
+
+// Management list endpoint: optional status/provider/created_after filters plus
+// stable keyset pagination on (created_at DESC, id DESC).
+func (q *Queries) ListTasksFiltered(ctx context.Context, arg ListTasksFilteredParams) ([]Task, error) {
+	rows, err := q.db.Query(ctx, listTasksFiltered,
+		arg.Status,
+		arg.Provider,
+		arg.CreatedAfter,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.LimitCount,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Task{}
+	for rows.Next() {
+		var i Task
+		if err := rows.Scan(
+			&i.ID,
+			&i.Provider,
+			&i.RepoUrl,
+			&i.Ref,
+			&i.Instruction,
+			&i.InstructionSha256,
+			&i.Status,
+			&i.Priority,
+			&i.MaxAttempts,
+			&i.NextRunAt,
+			&i.CurrentAttemptID,
+			&i.FencingEpoch,
+			&i.Version,
+			&i.CancelRequestedAt,
+			&i.ErrorCode,
+			&i.EventSeq,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockNextClaimableTask = `-- name: LockNextClaimableTask :one
 SELECT id, provider, repo_url, ref, instruction, instruction_sha256, status, priority, max_attempts, next_run_at, current_attempt_id, fencing_epoch, version, cancel_requested_at, error_code, event_seq, created_at, updated_at FROM tasks
 WHERE status = 'queued'

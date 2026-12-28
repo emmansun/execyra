@@ -9,3 +9,9 @@ WHERE principal = $1 AND key = $2;
 -- name: DeleteExpiredIdempotencyKeys :execrows
 DELETE FROM idempotency_keys
 WHERE expires_at <= now();
+
+-- name: DeleteExpiredIdempotencyKey :execrows
+DELETE FROM idempotency_keys
+WHERE principal = sqlc.arg(principal)
+  AND key = sqlc.arg(key)
+  AND expires_at <= sqlc.arg(now_time);

@@ -45,6 +45,21 @@ SELECT * FROM tasks
 ORDER BY created_at DESC, id DESC
 LIMIT sqlc.arg(limit_count);
 
+-- name: ListTasksFiltered :many
+-- Management list endpoint: optional status/provider/created_after filters plus
+-- stable keyset pagination on (created_at DESC, id DESC).
+SELECT * FROM tasks
+WHERE (sqlc.narg(status)::text IS NULL OR status = sqlc.narg(status)::text)
+  AND (sqlc.narg(provider)::text IS NULL OR provider = sqlc.narg(provider)::text)
+  AND (sqlc.narg(created_after)::timestamptz IS NULL OR created_at > sqlc.narg(created_after)::timestamptz)
+  AND (
+      sqlc.narg(cursor_created_at)::timestamptz IS NULL
+      OR created_at < sqlc.narg(cursor_created_at)::timestamptz
+      OR (created_at = sqlc.narg(cursor_created_at)::timestamptz AND id < sqlc.narg(cursor_id)::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT sqlc.arg(limit_count);
+
 -- name: IncrementTaskFencingEpoch :one
 UPDATE tasks
 SET fencing_epoch = fencing_epoch + 1

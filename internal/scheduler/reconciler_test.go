@@ -110,6 +110,116 @@ func TestReconcileOnceRecoversExpiredLeaseToRetryWait(t *testing.T) {
 	f.db.AssertLeaseKeyInvariants(t, f.ctx, testLeaseSecrets())
 }
 
+func TestReconcileOncePrunesExpiredIdempotencyKeys(t *testing.T) {
+	f := setupClaimedFixture(t, time.Minute)
+	if _, err := f.db.Pool.Exec(f.ctx, `
+		INSERT INTO idempotency_keys (principal, key, request_hash, task_id, expires_at)
+		VALUES
+			('bootstrap-management', 'expired-key', $2, $1, clock_timestamp() - interval '1 hour'),
+			('bootstrap-management', 'active-key', $2, $1, clock_timestamp() + interval '1 hour')
+	`, f.taskID, []byte{0x01, 0x02}); err != nil {
+		t.Fatalf("seed idempotency keys: %v", err)
+	}
+
+	r := &Reconciler{DB: f.db.Pool, Jitter: testJitter(0.5)}
+	result, err := r.ReconcileOnce(f.ctx)
+	if err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	if result != (ReconcileResult{ExpiredIdempotencyKeys: 1}) {
+		t.Fatalf("result = %+v, want ExpiredIdempotencyKeys=1", result)
+	}
+	var remainingKey string
+	if err := f.db.Pool.QueryRow(f.ctx,
+		`SELECT key FROM idempotency_keys WHERE principal = 'bootstrap-management'`).Scan(&remainingKey); err != nil {
+		t.Fatalf("load remaining idempotency key: %v", err)
+	}
+	if remainingKey != "active-key" {
+		t.Fatalf("remaining idempotency key = %q, want active-key", remainingKey)
+	}
+	if n := countRows(t, f.ctx, f.db, "idempotency_keys"); n != 1 {
+		t.Fatalf("idempotency_keys rows = %d, want 1", n)
+	}
+}
+
+func TestReconcileOnceCancellationSkipsIdempotencyCleanup(t *testing.T) {
+	f := setupClaimedFixture(t, time.Minute)
+	startClaimedAttempt(t, f)
+	svc := newCompleteService(f.db.Pool, testJitter(0.5))
+	req := completeRequestFromFixture(f, task.OutcomeFailed)
+	req.ErrorCode = task.ErrorCodeTimeout
+	if _, err := svc.Complete(f.ctx, req); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if _, err := f.db.Pool.Exec(f.ctx,
+		`UPDATE tasks SET next_run_at = clock_timestamp() - interval '1 second' WHERE id = $1`, f.taskID); err != nil {
+		t.Fatalf("make retry_wait due: %v", err)
+	}
+	if _, err := f.db.Pool.Exec(f.ctx, `
+		INSERT INTO idempotency_keys (principal, key, request_hash, task_id, expires_at)
+		VALUES ('bootstrap-management', 'expired-key', $2, $1, clock_timestamp() - interval '1 hour')
+	`, f.taskID, []byte{0x01, 0x02}); err != nil {
+		t.Fatalf("seed expired idempotency key: %v", err)
+	}
+
+	loopCtx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	r := &Reconciler{
+		DB:     &cancelOnScanCommitPool{inner: f.db.Pool, cancel: cancel},
+		Jitter: testJitter(0.5),
+	}
+	result, err := r.ReconcileOnce(loopCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReconcileOnce error = %v, want context.Canceled", err)
+	}
+	if result != (ReconcileResult{}) {
+		t.Fatalf("result = %+v, want zero after cancellation", result)
+	}
+	if taskRow := getTaskRow(t, f.ctx, f.db, f.taskID); taskRow.Status != string(task.StatusRetryWait) {
+		t.Fatalf("task = %s after cancelled reconcile, want retry_wait", taskRow.Status)
+	}
+	if n := countRows(t, f.ctx, f.db, "idempotency_keys"); n != 1 {
+		t.Fatalf("idempotency_keys rows = %d, want 1 (cleanup skipped after cancellation)", n)
+	}
+	if got := strings.Count(err.Error(), context.Canceled.Error()); got != 1 {
+		t.Fatalf("cancellation error count = %d in %q, want 1", got, err.Error())
+	}
+}
+
+// cancelOnScanCommitPool cancels the reconcile context right after the READ
+// ONLY candidate scan commits, simulating cancellation before the due-retry
+// loop runs.
+type cancelOnScanCommitPool struct {
+	inner  store.Beginner
+	cancel context.CancelFunc
+}
+
+func (p *cancelOnScanCommitPool) Begin(ctx context.Context) (pgx.Tx, error) {
+	return p.inner.Begin(ctx)
+}
+
+func (p *cancelOnScanCommitPool) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	tx, err := p.inner.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if opts.AccessMode == pgx.ReadOnly {
+		return &cancelOnCommitTx{Tx: tx, cancel: p.cancel}, nil
+	}
+	return tx, nil
+}
+
+type cancelOnCommitTx struct {
+	pgx.Tx
+	cancel context.CancelFunc
+}
+
+func (t *cancelOnCommitTx) Commit(ctx context.Context) error {
+	err := t.Tx.Commit(ctx)
+	t.cancel()
+	return err
+}
+
 func TestReconcileOnceExhaustsRetries(t *testing.T) {
 	f := setupClaimedFixture(t, time.Minute)
 	startClaimedAttempt(t, f)

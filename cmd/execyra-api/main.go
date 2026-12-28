@@ -2,17 +2,18 @@
 //
 // Startup order:
 //  1. parse EXECYRA_* config + flags
-//  2. bind the HTTP listener (fail fast before any database side effects)
-//  3. connect pgxpool
-//  4. optional migrations (--migrate)
-//  5. quota initialization (default: only insert missing scopes; QUOTA_SYNC
+//  2. validate listen security (non-local requires TLS) and load the TLS config
+//  3. bind the HTTP listener (fail fast before any database side effects)
+//  4. connect pgxpool
+//  5. optional migrations (--migrate)
+//  6. quota initialization (default: only insert missing scopes; QUOTA_SYNC
 //     updates existing limits without touching in_use)
-//  6. VerifyQuotaInvariants (REPEATABLE READ READ ONLY snapshot, fail fast)
-//  7. VerifyLeaseKeyInvariants (fail fast)
-//  8. bootstrap tokens (hash-only)
-//  9. reconciler goroutine (ReconcileOnce loop when enabled)
+//  7. VerifyQuotaInvariants (REPEATABLE READ READ ONLY snapshot, fail fast)
+//  8. VerifyLeaseKeyInvariants (fail fast)
+//  9. bootstrap tokens (hash-only)
 //
-// 10. HTTP server (placeholder)
+// 10. reconciler goroutine (ReconcileOnce loop when enabled)
+// 11. HTTP server (management + daemon internal API)
 //
 // Logs are JSON via log/slog and never contain tokens, secrets, instructions
 // or database credentials.
@@ -20,6 +21,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -46,10 +48,22 @@ import (
 )
 
 const (
-	connectTimeout  = 15 * time.Second
-	migrateTimeout  = 2 * time.Minute
-	checkTimeout    = 30 * time.Second
+	connectTimeout = 15 * time.Second
+	migrateTimeout = 2 * time.Minute
+	checkTimeout   = 30 * time.Second
+	// shutdownTimeout is the graceful drain window. In-flight requests may
+	// outlive it (ReadTimeout+WriteTimeout is longer); shutting down past the
+	// window force-closes the remaining connections and logs a warning rather
+	// than failing the process.
 	shutdownTimeout = 15 * time.Second
+
+	// HTTP server timeouts bound slow clients so they cannot hold the global
+	// concurrency semaphore indefinitely. Every endpoint is a short DB-backed
+	// operation, so a 30s read/write budget is generous.
+	httpReadHeaderTimeout = 10 * time.Second
+	httpReadTimeout       = 30 * time.Second
+	httpWriteTimeout      = 30 * time.Second
+	httpIdleTimeout       = 120 * time.Second
 )
 
 func main() {
@@ -79,11 +93,24 @@ func run(ctx context.Context, args, environ []string, logOut io.Writer) error {
 		}
 	}
 
+	// Reject insecure non-local listeners and load the certificate before
+	// touching the database so bad TLS config fails fast.
+	if err := api.ValidateListenSecurity(cfg.ListenAddr, cfg.TLSCertFile, cfg.TLSKeyFile); err != nil {
+		return redactError(err, cfg)
+	}
+	tlsConfig, err := api.LoadTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile)
+	if err != nil {
+		return redactError(err, cfg)
+	}
+
 	// Bind the listener before touching the database so an invalid or busy
 	// address fails fast without running migrations or bootstrap side effects.
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return redactError(fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err), cfg)
+	}
+	if tlsConfig != nil {
+		ln = tls.NewListener(ln, tlsConfig)
 	}
 	defer func() { _ = ln.Close() }()
 
@@ -92,6 +119,7 @@ func run(ctx context.Context, args, environ []string, logOut io.Writer) error {
 
 	logger.Info("starting execyra-api",
 		"listen_addr", cfg.ListenAddr,
+		"tls_enabled", tlsConfig != nil,
 		"lease_key_version", cfg.LeaseCurrentKeyVersion,
 		"lease_key_versions_configured", configuredKeyVersions(cfg.LeaseSecrets),
 		"lease_ttl", cfg.LeaseTTL.String(),
@@ -161,18 +189,59 @@ func run(ctx context.Context, args, environ []string, logOut io.Writer) error {
 	}
 	logger.Info("startup checks passed", "bootstrap_daemon_tokens", len(daemonTokens))
 
+	tokenManager, err := scheduler.NewLeaseTokenManager(cfg.LeaseSecrets, cfg.LeaseCurrentKeyVersion)
+	if err != nil {
+		return redactError(fmt.Errorf("init lease token manager: %w", err), cfg)
+	}
+	jitter := task.NewSeededJitter(time.Now().UnixNano())
+
+	daemonService := &scheduler.DaemonService{DB: pool}
+	claimService := &scheduler.ClaimService{
+		DB:       pool,
+		Tokens:   tokenManager,
+		LeaseTTL: cfg.LeaseTTL,
+	}
+	heartbeatService := &scheduler.HeartbeatService{
+		DB:       pool,
+		LeaseTTL: cfg.LeaseTTL,
+	}
+	startService := &scheduler.StartService{DB: pool}
+	completeService := &scheduler.CompleteService{
+		DB:                        pool,
+		DisableRetryOnProcessExit: !cfg.RetryOnProcessExit,
+		Jitter:                    jitter,
+	}
+	adminService := &scheduler.AdminService{
+		DB:                   pool,
+		IdempotencyRetention: cfg.IdempotencyRetention,
+	}
+
 	if cfg.ReconcilerEnabled {
 		reconciler := &scheduler.Reconciler{
-			DB:     pool,
-			Jitter: task.NewSeededJitter(time.Now().UnixNano()),
+			DB:        pool,
+			Jitter:    jitter,
+			BatchSize: scheduler.DefaultReconcileBatchSize,
 		}
 		scheduler.StartReconcilerLoop(ctx, reconciler, cfg.ReconcilerInterval, logger)
 	}
 
-	server := &http.Server{
-		Handler:           api.NewPlaceholderHandler(),
-		ReadHeaderTimeout: 10 * time.Second,
+	handler, err := api.NewServer(api.Options{
+		Logger:             logger,
+		DB:                 pool,
+		Daemons:            daemonService,
+		Claims:             claimService,
+		Heartbeats:         heartbeatService,
+		Starts:             startService,
+		Completes:          completeService,
+		Admin:              adminService,
+		EnabledProviders:   cfg.EnabledProviderSet(),
+		RepoAllowlist:      cfg.RepoAllowlist,
+		DefaultMaxAttempts: cfg.MaxAttemptsDefault,
+	})
+	if err != nil {
+		return redactError(fmt.Errorf("build API server: %w", err), cfg)
 	}
+	server := newHTTPServer(handler)
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- server.Serve(ln)
@@ -189,15 +258,41 @@ func run(ctx context.Context, args, environ []string, logOut io.Writer) error {
 		logger.Info("shutdown signal received")
 	}
 
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancelShutdown()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		return redactError(fmt.Errorf("shutdown http server: %w", err), cfg)
+	if err := shutdownHTTPServer(server, shutdownTimeout, logger); err != nil {
+		return redactError(err, cfg)
 	}
 	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return redactError(fmt.Errorf("http server: %w", err), cfg)
 	}
 	logger.Info("shutdown complete")
+	return nil
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+	}
+}
+
+// shutdownHTTPServer drains active connections within timeout. A slow in-flight
+// request can outlive the grace window, so an expired window force-closes the
+// remaining connections and is logged as a warning instead of returning an
+// error: a rolling restart must not report a crash (exit code 1).
+func shutdownHTTPServer(server *http.Server, timeout time.Duration, logger *slog.Logger) error {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
+	defer cancelShutdown()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("shutdown http server: %w", err)
+		}
+		logger.Warn("shutdown grace period expired; closing remaining connections",
+			"shutdown_timeout", timeout.String())
+		_ = server.Close()
+	}
 	return nil
 }
 

@@ -177,6 +177,7 @@
      - 否则 `attempt_no < max_attempts` → `retry_wait` + 按 D5 退避设 `next_run_at`。
      - 否则 → `failed(error_code=lease_expired)`。
   5. 同一次扫描将到期 `retry_wait`（`next_run_at <= clock_timestamp()`）的 Task 按 D17 顺序锁 Task 后 CAS 为 `queued`。
+  6. 同一次扫描（`ReconcileOnce` 尾部）按 `expires_at <= now()` 清理过期 `idempotency_keys` 行（清计数计入 `ExpiredIdempotencyKeys`；保留期内记录语义不变，过期 key 本就可作为新请求复用），避免表无限增长。该清理随 `ReconcileOnce` 执行，因此 `--reconciler=false` 关闭 Reconciler 时需运维保证至少一个实例启用 Reconciler（否则 Lease 回收与过期幂等键清理均停止；关闭时过期幂等键仅在同 key 复用时惰性删除）。
 - Reconciler 产生的 `lease_expired` 没有原始 Complete 提交结果（`result_fingerprint IS NULL`），旧 Daemon 迟到的 Complete MUST 返回 409 `STALE_LEASE` 而不写入任何结果（D11，RH-M1-027）。
 - 取消路径的完整语义：只有 Daemon 通过 Complete 上报了 `termination_result ∈ {graceful,forced,already_exited}` 时任务才进入 `cancelled`；Daemon 失联或未确认时经 Reconciler 进入 `failed(cancel_unconfirmed)`，旧 Daemon 后续任何请求返回 409 `STALE_LEASE`/`STALE_INCARNATION`。
 - **物理执行保证**：M1 只能证明逻辑所有权唯一，不能证明旧进程已停止。M2 的 `execyrad` 必须实现：每 Attempt 独立执行环境（worktree/目录 + 独立进程组）、无共享可写工作区、Lease 失联/取消即终止进程树并验证、受限外部凭据、禁止自动 push/merge、复用资源前验证清理；未确认清理时上报 `kill_failed` 并触发 Daemon `quarantined`。在 M2 落地前，服务端对 `lease_expired` 的自动重试仅代表**逻辑重派**，不承诺无物理重叠。
@@ -209,7 +210,7 @@
 ### D9 任务输入与校验（含 SSRF 边界）
 
 - `POST /v1/tasks` 接收 `instruction` 内联文本（≤64KiB，非空）并计算 `instruction_sha256`；`instruction_ref` 作为后续扩展位不再使用。instruction 原文仅存库供 M2 Daemon 以受权方式获取，M1 不通过任何 API 返回其正文（快照只返回 `instruction_sha256`），且不进入日志与审计事件。
-- `ref` 匹配 `^[A-Za-z0-9._/-]{1,200}$`；`repo_url` 仅允许 `https://` 或 `ssh://git@` 且 host 在 `--repo-allowlist` 内，拒绝 loopback/link-local/私网 IP 字面量与非法 URL（SSRF 输入校验）。
+- `ref` 匹配 `^[A-Za-z0-9._/-]{1,200}$`；`repo_url` 仅允许 `https://` 或 `ssh://git@`，显式端口仅允许 scheme 默认端口（`https` 443、`ssh` 22），且 host 在 `--repo-allowlist` 内，拒绝 loopback/link-local/私网 IP 字面量与非法 URL（SSRF 输入校验）。
 - **M1 仅负责输入校验**：DNS 解析到私网地址、DNS Rebinding、HTTP Redirect、Git URL Rewrite、SSH ProxyCommand、Git Submodule/LFS、凭据泄露等实际网络访问控制由 M2 Runtime Sandbox 实现（在 M2 规范中作为强制要求）。
 - 请求体 >1MiB → 413；JSON 未知字段 → 422（严格解码）。
 
@@ -235,7 +236,7 @@
 ### D12 Daemon 身份、incarnation 注册与生命周期（P0-3）
 
 - 稳定身份 `daemon_id` 由凭据绑定：`api_tokens.daemon_id` 在引导时由 `EXECYRA_BOOTSTRAP_DAEMON_TOKENS`（`daemon_id:token`）写入，请求处理时从认证上下文取得，不信任请求体字段；请求体 `daemon_id` 若出现且不匹配 → 403 `DAEMON_IDENTITY_MISMATCH`。
-- **incarnation 由受认证的注册操作建立**：`POST /internal/daemons/register`，认证为 daemon token，请求体 `{incarnation_id, version, capabilities, providers}`（daemon 角色，`daemon_id` 派生）。语义：
+- **incarnation 由受认证的注册操作建立**：`POST /internal/daemons/register`，认证为 daemon token，请求体 `{incarnation_id, version, capabilities, providers}`（daemon 角色，`daemon_id` 派生；其中 `providers` 仅为兼容客户端接收，不持久化也不回显，注册元数据为 `version` + `capabilities`）。语义：
   - Daemon `quarantined` → 409 `DAEMON_QUARANTINED`；`draining` 允许注册（仅拒绝 Claim）。
   - 同一 `incarnation_id` 重复注册 → 200 幂等（更新 `last_seen_at`、capabilities/version）。
   - 不同 `incarnation_id` → **原子接管**（`SELECT ... FROM daemons WHERE id=$1 FOR UPDATE` 行锁下执行，与 Claim 等事务串行化）：单事务更新 `daemons.current_incarnation_id`、`version`、`capabilities`、`registered_at`、`last_seen_at`；只有最新注册的 incarnation 是 `current`。同一稳定 daemon_id 第一版不允许两个进程同时作为当前 incarnation 注册：后注册立即令旧 incarnation 失效（单写者语义），旧 incarnation 之后的所有 Claim/Heartbeat/Start/Complete（含已终结 attempt 的幂等 Complete Replay）返回 409 `STALE_INCARNATION`，新 incarnation 也不继承旧 attempt 的 token（复用旧 token 的 Complete 返回 409 `STALE_LEASE`，历史结果只读恢复走管理面快照）；旧 Lease 不被继承、不转移、不延长，等待 TTL 过期后由 Reconciler 回收；新 incarnation 的 Claim 只能创建新 attempt。
@@ -284,8 +285,8 @@
 ### D16 工程骨架与配置
 
 - 目录：`cmd/execyra-api`（M1 唯一可执行文件）、`internal/{task,scheduler,store,api,events,clock,config}`、`internal/store/queries/*.sql` + `sqlc.yaml`、`migrations/*.sql`、`internal/testkit/*`、`test/integration/*`、`deploy/compose/docker-compose.yml`。
-- 配置（`EXECYRA_` 前缀 + flag 覆盖）：`DATABASE_URL`、`LISTEN_ADDR`（:8080）、`LEASE_SECRET`（≥32B 必填）、`LEASE_KEY_VERSION`（默认 1）、`LEASE_SECRET_PREVIOUS`、`LEASE_PREVIOUS_KEY_VERSION`（默认 `current-1`）、`LEASE_TTL`（60s，最小 1s）、`RECONCILER_INTERVAL`（10s）、`MAX_ATTEMPTS_DEFAULT`（3）、`RETRY_ON_PROCESS_EXIT`（true）、`IDEMPOTENCY_RETENTION`（24h）、`QUOTA_GLOBAL`、`QUOTA_PROVIDER_<NAME>`、`QUOTA_SYNC`（默认 false，仅显式开启时用配置更新已有配额 limit）、`REPO_ALLOWLIST`、`ENABLED_PROVIDERS`（`qoder,claude,codex`）、`BOOTSTRAP_MANAGEMENT_TOKEN`、`BOOTSTRAP_DAEMON_TOKENS`、`--migrate`、`--reconciler=false`。
-- 启动顺序：解析配置 → 绑定 HTTP 监听 socket（fail fast，绑定失败在一切 DB 副作用之前退出；绑定后尚未 `Serve`，就绪探针须用 HTTP 而非 TCP）→ 连接池 → 可选迁移 → 配额初始化（默认仅补插缺失 scope，`QUOTA_SYNC=true` 时才更新已有 limit，不重置 `in_use`）→ `VerifyQuotaInvariants`（在 `REPEATABLE READ READ ONLY` 一致性快照中检查，fail fast）→ `VerifyLeaseKeyInvariants`（fail fast）→ bootstrap tokens → Reconciler goroutine → HTTP server（在已绑定的 listener 上 `Serve`）；SIGTERM 优雅停机；重启后状态全部来自 DB；所有实例使用相同 `LEASE_SECRET*` 与版本号。各启动阶段采用独立超时预算（连接/迁移/自检各自计时），避免慢阶段耗尽后续预算。
+- 配置（`EXECYRA_` 前缀 + flag 覆盖）：`DATABASE_URL`、`LISTEN_ADDR`（:8080）、`TLS_CERT_FILE`/`TLS_KEY_FILE`（必须成对配置；非本地监听地址必须启用 TLS，仅 loopback 允许明文）、`LEASE_SECRET`（≥32B 必填）、`LEASE_KEY_VERSION`（默认 1）、`LEASE_SECRET_PREVIOUS`、`LEASE_PREVIOUS_KEY_VERSION`（默认 `current-1`）、`LEASE_TTL`（60s，最小 1s）、`RECONCILER_INTERVAL`（10s）、`MAX_ATTEMPTS_DEFAULT`（3）、`RETRY_ON_PROCESS_EXIT`（true）、`IDEMPOTENCY_RETENTION`（24h）、`QUOTA_GLOBAL`、`QUOTA_PROVIDER_<NAME>`、`QUOTA_SYNC`（默认 false，仅显式开启时用配置更新已有配额 limit）、`REPO_ALLOWLIST`、`ENABLED_PROVIDERS`（`qoder,claude,codex`）、`BOOTSTRAP_MANAGEMENT_TOKEN`、`BOOTSTRAP_DAEMON_TOKENS`、`--migrate`、`--reconciler=false`。
+- 启动顺序：解析配置 → 校验监听安全（非本地监听地址必须启用 TLS）并加载证书（fail fast）→ 绑定 HTTP 监听 socket（fail fast，绑定失败在一切 DB 副作用之前退出；绑定后尚未 `Serve`，就绪探针须用 HTTP 而非 TCP）→ 连接池 → 可选迁移 → 配额初始化（默认仅补插缺失 scope，`QUOTA_SYNC=true` 时才更新已有 limit，不重置 `in_use`）→ `VerifyQuotaInvariants`（在 `REPEATABLE READ READ ONLY` 一致性快照中检查，fail fast）→ `VerifyLeaseKeyInvariants`（fail fast）→ bootstrap tokens → Reconciler goroutine → HTTP server（在已绑定的 listener 上 `Serve`）；SIGTERM 优雅停机（`Shutdown` 宽限期 15s 到期强制关闭剩余连接并记录 warning，不使进程以失败退出）；重启后状态全部来自 DB；所有实例使用相同 `LEASE_SECRET*` 与版本号。各启动阶段采用独立超时预算（连接/迁移/自检各自计时），避免慢阶段耗尽后续预算。
 
 ### D17 全局锁顺序与并发事务纪律
 

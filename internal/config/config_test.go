@@ -65,6 +65,9 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.BootstrapDaemonTokens) != 0 || cfg.BootstrapManagementToken != "" {
 		t.Errorf("unexpected bootstrap tokens: %+v", cfg.BootstrapDaemonTokens)
 	}
+	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
+		t.Errorf("TLS files = %q/%q, want empty", cfg.TLSCertFile, cfg.TLSKeyFile)
+	}
 }
 
 func TestLoadLeaseSecretValidation(t *testing.T) {
@@ -387,6 +390,29 @@ func TestLoadBootstrapTokens(t *testing.T) {
 	for _, v := range bad {
 		if _, err := Load(nil, append(baseEnv(), "EXECYRA_BOOTSTRAP_DAEMON_TOKENS="+v)); err == nil {
 			t.Errorf("Load with tokens %q error = nil, want error", v)
+		}
+	}
+}
+
+func TestLoadTLSFiles(t *testing.T) {
+	t.Parallel()
+	cfg, err := Load(nil, append(baseEnv(),
+		"EXECYRA_TLS_CERT_FILE=/etc/execyra/cert.pem",
+		"EXECYRA_TLS_KEY_FILE=/etc/execyra/key.pem",
+	))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.TLSCertFile != "/etc/execyra/cert.pem" || cfg.TLSKeyFile != "/etc/execyra/key.pem" {
+		t.Errorf("TLS files = %q/%q", cfg.TLSCertFile, cfg.TLSKeyFile)
+	}
+
+	for _, env := range [][]string{
+		append(baseEnv(), "EXECYRA_TLS_CERT_FILE=/etc/execyra/cert.pem"),
+		append(baseEnv(), "EXECYRA_TLS_KEY_FILE=/etc/execyra/key.pem"),
+	} {
+		if _, err := Load(nil, env); err == nil || !strings.Contains(err.Error(), "must be set together") {
+			t.Errorf("Load(%v) error = %v, want must be set together", env, err)
 		}
 	}
 }

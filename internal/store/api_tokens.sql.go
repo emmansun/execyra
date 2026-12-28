@@ -32,6 +32,29 @@ func (q *Queries) GetAPITokenByHash(ctx context.Context, tokenHash []byte) (ApiT
 	return i, err
 }
 
+const getActiveAPITokenByHash = `-- name: GetActiveAPITokenByHash :one
+SELECT id, principal, role, daemon_id, token_hash, expires_at, revoked_at, created_at FROM api_tokens
+WHERE token_hash = $1
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > clock_timestamp())
+`
+
+func (q *Queries) GetActiveAPITokenByHash(ctx context.Context, tokenHash []byte) (ApiToken, error) {
+	row := q.db.QueryRow(ctx, getActiveAPITokenByHash, tokenHash)
+	var i ApiToken
+	err := row.Scan(
+		&i.ID,
+		&i.Principal,
+		&i.Role,
+		&i.DaemonID,
+		&i.TokenHash,
+		&i.ExpiresAt,
+		&i.RevokedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const insertAPIToken = `-- name: InsertAPIToken :exec
 INSERT INTO api_tokens (id, principal, role, daemon_id, token_hash, expires_at)
 VALUES ($1, $2, $3, $4, $5, $6)

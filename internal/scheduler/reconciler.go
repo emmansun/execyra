@@ -30,9 +30,10 @@ type Reconciler struct {
 
 // ReconcileResult reports the actions taken by one ReconcileOnce scan.
 type ReconcileResult struct {
-	ExpiredLeases int
-	Requeued      int
-	Skipped       int
+	ExpiredLeases          int
+	Requeued               int
+	Skipped                int
+	ExpiredIdempotencyKeys int64
 }
 
 // errReconcileSkip signals that a candidate no longer qualifies under the held
@@ -55,7 +56,9 @@ func (r *Reconciler) jitterSource() task.JitterSource {
 // A failing candidate is recorded and the remaining candidates are still
 // processed, so one bad task cannot block recovery of the rest of the batch;
 // all candidate errors are returned joined together with the partial result.
-// Candidate processing stops early when ctx is cancelled.
+// Candidate processing stops early when ctx is cancelled. The scan also prunes
+// idempotency_keys rows whose expires_at has passed (D6), so the table does not
+// grow without bound.
 func (r *Reconciler) ReconcileOnce(ctx context.Context) (ReconcileResult, error) {
 	if r.DB == nil {
 		return ReconcileResult{}, InternalError(errors.New("reconciler is not configured"))
@@ -114,6 +117,7 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) (ReconcileResult, error)
 		for _, taskID := range dueRetryTaskIDs {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				errs = append(errs, ctxErr)
+				canceled = true
 				break
 			}
 			handleErr := RunTxWithRetry(ctx, r.DB, r.Retry, func(tx pgx.Tx) error {
@@ -129,7 +133,34 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) (ReconcileResult, error)
 			}
 		}
 	}
+	if !canceled {
+		expiredKeys, cleanupErr := r.cleanupExpiredIdempotencyKeys(ctx)
+		if cleanupErr != nil {
+			errs = append(errs, cleanupErr)
+		} else {
+			result.ExpiredIdempotencyKeys = expiredKeys
+		}
+	}
 	return result, errors.Join(errs...)
+}
+
+// cleanupExpiredIdempotencyKeys deletes idempotency_keys rows past their
+// expires_at in a short standalone transaction. Expired keys are reusable as
+// new requests by CreateTask, so removing them does not change semantics.
+func (r *Reconciler) cleanupExpiredIdempotencyKeys(ctx context.Context) (int64, error) {
+	tx, err := r.DB.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("begin expired idempotency key cleanup: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	deleted, err := store.New(tx).DeleteExpiredIdempotencyKeys(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired idempotency keys: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit expired idempotency key cleanup: %w", err)
+	}
+	return deleted, nil
 }
 
 // reconcileExpiredLease recovers one expired lease: the Attempt becomes
@@ -394,14 +425,16 @@ func StartReconcilerLoop(ctx context.Context, r *Reconciler, interval time.Durat
 						"error", err.Error(),
 						"expired_leases", result.ExpiredLeases,
 						"requeued", result.Requeued,
-						"skipped", result.Skipped)
+						"skipped", result.Skipped,
+						"expired_idempotency_keys", result.ExpiredIdempotencyKeys)
 					continue
 				}
 				log.Debug("reconciler scan completed",
 					"interval", interval.String(),
 					"expired_leases", result.ExpiredLeases,
 					"requeued", result.Requeued,
-					"skipped", result.Skipped)
+					"skipped", result.Skipped,
+					"expired_idempotency_keys", result.ExpiredIdempotencyKeys)
 			}
 		}
 	}()
