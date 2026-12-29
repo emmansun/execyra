@@ -1,0 +1,272 @@
+name: CI
+
+# Runs the full M1 verification pipeline on GitHub-hosted ubuntu runners
+# (Docker is available there, gcc enables -race, and a pinned PostgreSQL
+# service container replaces the local embedded/container DB).
+#
+# Layout:
+#   lint            gofmt / go build / go vet / sqlc drift
+#   unit            internal + cmd + migrations tests (real PostgreSQL service)
+#   unit-race       same with -race
+#   integration     test/integration (tasks 8.1-8.29), default 20 rounds
+#   integration-race  test/integration with -race (dispatch only)
+#
+# Manual runs: Actions -> CI -> Run workflow, choose mode (default/heavy/stress),
+# seed and whether to run the -race integration job.
+# Scheduled runs (nightly) use heavy rounds (100) with the pinned default seed.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "compete mode: default (20 rounds), heavy (100) or stress (1000)"
+        required: true
+        default: default
+        type: choice
+        options:
+          - default
+          - heavy
+          - stress
+      seed:
+        description: "EXECYRA_TEST_SEED (defaults to 20261229 for reproducibility)"
+        required: false
+        default: "20261229"
+        type: string
+      race:
+        description: "Also run the integration suite with -race"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # 18:00 UTC daily: heavy integration run to catch low-probability races.
+    - cron: "0 18 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Shared by every job: the pg testkit creates one isolated schema per test
+  # when TEST_DATABASE_URL is set, so no testcontainers/Docker-in-Docker is
+  # needed in CI.
+  TEST_DATABASE_URL: postgres://execyra:execyra@localhost:5432/execyra_test?sslmode=disable
+  EXECYRA_TEST_MODE: ${{ inputs.mode || (github.event_name == 'schedule' && 'heavy') || 'default' }}
+  EXECYRA_TEST_SEED: ${{ inputs.seed || '20261229' }}
+  GOPROXY: https://proxy.golang.org,direct
+  GOTOOLCHAIN: auto
+
+jobs:
+  lint:
+    name: Lint, build, vet, sqlc diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l cmd internal migrations test)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt required for:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: sqlc diff (generated code up to date)
+        run: go tool sqlc diff
+
+  unit:
+    name: Unit & component tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: execyra
+          POSTGRES_PASSWORD: execyra
+          POSTGRES_DB: execyra_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U execyra -d execyra_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go test (internal, cmd, migrations)
+        run: go test -count=1 -timeout 30m ./internal/... ./cmd/... ./migrations/...
+
+  unit-race:
+    name: Unit & component tests (-race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: execyra
+          POSTGRES_PASSWORD: execyra
+          POSTGRES_DB: execyra_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U execyra -d execyra_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go test -race (internal, cmd, migrations)
+        run: go test -race -count=1 -timeout 45m ./internal/... ./cmd/... ./migrations/...
+
+  integration:
+    name: Integration suite (${{ inputs.mode || (github.event_name == 'schedule' && 'heavy') || 'default' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: execyra
+          POSTGRES_PASSWORD: execyra
+          POSTGRES_DB: execyra_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U execyra -d execyra_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Pre-build the binary so the cluster harness does not run `go build`
+      # inside tests (avoids cache contention across parallel package runs).
+      - name: Build execyra-api
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -o "$RUNNER_TEMP/bin/execyra-api" ./cmd/execyra-api
+
+      - name: Run integration suite (tasks 8.1-8.29)
+        env:
+          EXECYRA_API_BIN: ${{ runner.temp }}/bin/execyra-api
+        run: |
+          set -o pipefail
+          go test -count=1 -timeout 120m -v ./test/integration/... 2>&1 | tee integration.log
+
+      - name: Publish EXECYRA_CASE_RESULT summary
+        if: always()
+        run: |
+          {
+            echo "## Integration result"
+            echo
+            echo "- mode: \`${EXECYRA_TEST_MODE}\`"
+            echo "- seed: \`${EXECYRA_TEST_SEED}\`"
+            echo "- image: \`postgres:16.4-alpine\`"
+            echo
+            echo "### EXECYRA_CASE_RESULT lines"
+            echo '```json'
+            if [ -f integration.log ]; then
+              grep '^EXECYRA_CASE_RESULT ' integration.log || echo "(no structured case results emitted)"
+            else
+              echo "(integration.log missing)"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload integration log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-log-${{ github.run_attempt }}
+          path: integration.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  integration-race:
+    name: Integration suite (-race)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.race == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: execyra
+          POSTGRES_PASSWORD: execyra
+          POSTGRES_DB: execyra_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U execyra -d execyra_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build execyra-api
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -o "$RUNNER_TEMP/bin/execyra-api" ./cmd/execyra-api
+
+      - name: Run integration suite (-race)
+        env:
+          EXECYRA_API_BIN: ${{ runner.temp }}/bin/execyra-api
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout 150m -v ./test/integration/... 2>&1 | tee integration-race.log
+
+      - name: Upload integration -race log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-race-log-${{ github.run_attempt }}
+          path: integration-race.log
+          if-no-files-found: warn
+          retention-days: 14
