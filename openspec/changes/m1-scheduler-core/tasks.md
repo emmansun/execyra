@@ -62,35 +62,35 @@
 
 ## 8. 集成测试（test/integration，按 RH 编号）
 
-- [ ] 8.1 RH-002 并发原子 Claim：100 queued / 20 并发 / 3 进程 Claim，重复轮次，断言无重复无双 Lease、总数=100、无丢失；另加同 request_id 20 并发只建 1 个 attempt 且仅一条 `claim_requests` 与一组 `quota_reservations`（其余请求走前置判定/advisory lock + 只读重放，不产生额外 Task 锁或配额写入）
-- [ ] 8.2 RH-007 幂等提交与响应丢失：同 key 同 payload 重放同一任务、不同 payload 409 `IDEMPOTENCY_CONFLICT`、20 并行重复只建 1 任务；验证 canonical hash（键序/空白不影响）与保留期字段
-- [ ] 8.3 RH-009 并发配额不超售：`provider:x=1` + 20 并发 Claim，任意时刻有效 lease ≤1，完成后 `in_use=0` 且 `quota_reservations` 为空；断言失败/回收路径不泄漏、Complete 与 Reconciler 竞争时释放仅一次、`VerifyQuotaInvariants` 通过
-- [ ] 8.4 RH-004 旧执行者 Fencing：A 持 epoch=1 心跳暂停 → TTL 过期 → `ReconcileOnce` → B 取得 epoch=2；A 的 heartbeat/start/complete 全部 409 `STALE_LEASE`（或 `STALE_INCARNATION`）；B 完成且任务终态一致
-- [ ] 8.5 RH-003 Daemon SIGKILL 服务端部分：长任务 FakeDaemon 领取后停止心跳，短 TTL 到期后 `ReconcileOnce`，断言旧 attempt `lease_expired`、新 attempt epoch 递增、不超过 max_attempts、重试在预期周期内可领取
-- [ ] 8.6 RH-006 超时与 Retry Policy：固定 seed 下连续 `failed(timeout)` 三次，断言 attempt 数=3、仅出现 30s/120s 两档 ±20% 区间（`jitter_ms` 带符号且 `next_run_at` 匹配）、`retry_wait→queued` 提升后可再领取、最终 `failed`；另验证 `max_attempts=5` 时第三档封顶 300s
-- [ ] 8.7 RH-010 Lease 边界与时钟偏差：短 TTL 下到期前后 heartbeat 只有一方成功；FakeDaemon 配置时钟偏移不改变任何服务端判定
-- [ ] 8.8 RH-011 完成与取消竞争：屏障同时发送 complete 与 cancel 重复多轮，断言每轮唯一终态（succeeded 或 cancelled）、无双终态、配额只释放一次、冲突方响应合法；取消意图提交后迟到 same-attempt 成功 Complete 只得到当前快照或 409，不得覆盖
-- [ ] 8.9 RH-013 服务端事件持久化与游标恢复：状态转换审计事件 `task_seq` 连续、`after_seq` 断线恢复无缺口无重复、`after_seq` 超界返回空；校验非法转移/伪造所有权不产生事件；并发 Claim/Complete 下 `task_seq` 由行计数器分配无重复；断言 `payload` 仅含固定白名单字段（不含 instruction/token）
-- [ ] 8.10 安全与认证集成用例：无/错/过期/撤销 token 401、角色越权 403、伪造 `daemon_id` 403 `DAEMON_IDENTITY_MISMATCH`、未注册 Claim 409 `DAEMON_NOT_REGISTERED`、恶意 repo_url/ref/超长 instruction 422、请求体超限 413、token 不出现在任何日志输出中、快照不含 instruction 正文
-- [ ] 8.11 API 重启不丢任务：创建并领取任务后重启 API 进程集群，断言未终结任务状态、attempt、lease 仍可被正确 Claim/Complete/Reconcile
-- [ ] 8.12 RH-M1-015 Claim 响应丢失重放：Claim 提交后丢弃响应，同 daemon 同 request_id 同参数重放返回 200 同 attempt_id/epoch/expires_at/token，attempt 与配额无新增；改 incarnation 或改参数重放分别 409 `CLAIM_REQUEST_CONFLICT`
-- [ ] 8.13 RH-M1-016 Lease 重分配后旧请求不能恢复所有权：A 的 Claim 提交后过期被回收、B 以新 epoch 领取，A 以旧 request_id 重放得到 409 `CLAIM_EXPIRED`（任务已被 B 终结则 `CLAIM_SETTLED`），不签发 Lease、不改变任务/配额/事件，且 A 旧 token 的 heartbeat/start/complete 全部 409
-- [ ] 8.14 RH-M1-017 Complete vs Reconciler 唯一权威结果：屏障同时触发 Complete 与 `ReconcileOnce` 多轮，断言每个 attempt 只一个终态、只有一个权威结果被写入、配额只释放一次、`result_fingerprint` 幂等重放一致（返回原始结果信封）、无事件重复；回收先提交时迟到 Complete 返回 409 `STALE_LEASE` 且不写入 `result_fingerprint`
-- [ ] 8.15 RH-M1-018 Cancel vs Claim 不可绕过：queued 任务在 cancel 与多进程 Claim 同时到达的多轮竞争下，若 cancel 获胜则永不进入 leased/running；若 Claim 先行则进入 cancelling 且 Start 返回 409 `CANCELLATION_REQUESTED`；`retry_wait` 任务 cancel 直接 `cancelled` 200
-- [ ] 8.16 RH-M1-019 事务冲突分类处理与重试：注入 40001/40P01（真实高并发竞争或故障钩子），断言有界重试 3 次内成功且 attempt 数不变、重试耗尽返回 503 `TX_CONFLICT_RETRY_EXHAUSTED` 且同 request_id 后续重试幂等；人为制造 `(task_id, attempt_no)` 或 `events(task_id, task_seq)` 唯一冲突断言 500 `INTERNAL` 且不盲目重试
-- [ ] 8.17 取消中任务 Lease 过期：任务处于 `cancelling`，Daemon 停止心跳至 TTL 过期，`ReconcileOnce` 后断言 attempt `lease_expired`、任务 `failed(error_code=cancel_unconfirmed)` 不可重试、`termination_confirmed=false`、`execution_cleanup_status='unknown'`、事件含 `termination_confirmed=false`，绝不自动转 `cancelled`
-- [ ] 8.18 取消后的 Complete 裁决：对 `cancelling` 任务（分别覆盖 attempt 为 `leased` 与 `running`）以 `termination_result` = `graceful`/`forced`（→ `cancelled`+`confirmed`）、`already_exited`（→ `cancelled`+`not_required`）、`kill_failed`（→ `failed(kill_failed)`+`failed` 且 daemon `quarantined`）、缺失（422 `TERMINATION_RESULT_REQUIRED`）调用 Complete
-- [ ] 8.19 RH-M1-020 Claim 成功但未 Start 时响应丢失重放：Claim 提交后不 Start、丢弃响应，重放同一请求返回 200 同一 Lease 且 `expires_at`/epoch 不变、attempt/quota_reservations 不增加；任务转为 `cancelling` 后重放返回 `cancel_requested=true` 且 Start 被拒（Release Gate）
-- [ ] 8.20 RH-M1-021 Daemon 重启 incarnation 改变：I1 注册并领取任务后 I2 注册接管，I1 的 heartbeat/start/complete 返回 409 `STALE_INCARNATION` 且不改变状态，旧 Lease 到期由 `ReconcileOnce` 回收，I2 新 Claim 创建新 attempt 且不继承旧 Lease；I2 用旧 attempt token 发送原 Complete 返回 409 `STALE_LEASE`（不返回原始结果信封）、I1 重放返回 409 `STALE_INCARNATION`，I2 通过管理面 `GET /v1/tasks/{id}` 快照（`latest_attempt`）可只读获取历史结果（Release Gate）
-- [ ] 8.21 RH-M1-022 配额配置变更后按原始预占作用域释放：Claim 后修改配额配置（新增 provider 行/调整 global limit），Complete 后断言按 `quota_reservations` 原始作用域回减、`in_use` 回到预期、`VerifyQuotaInvariants` 通过
-- [ ] 8.22 RH-M1-023 Claim/Complete/Reconciler 并发：多进程多轮并发 Claim、Complete、Cancel 与 `ReconcileOnce`，断言无未处理死锁/序列化残留、无锁等待、无配额泄漏、`VerifyQuotaInvariants` 通过、每任务至多一个权威 Lease；多实例并发写入期间某实例执行 `VerifyQuotaInvariants` 不因跨语句快照误报（真实不一致仍 fail fast）（Release Gate）
-- [ ] 8.23 RH-M1-024 Lease 到期边界锁等待：独立连接持 Task 行锁至 `expires_at` 之后释放，等待中的 heartbeat/start/complete 以 `clock_timestamp()` 判定过期返回 409 `STALE_LEASE`，不修改状态（Release Gate）
-- [ ] 8.24 RH-M1-025 Secret Rotation during active Lease：key_version=1 签发的有效 Lease 在部署为 key_version=2（保留 previous=1）后仍可 heartbeat/complete，新 Claim 使用 key_version=2；移除 previous 且仍有旧 lease 时启动自检失败（或重放返回 409 `CLAIM_REPLAY_UNAVAILABLE`）
-- [ ] 8.25 RH-M1-026 Register vs Claim Race：I1 已注册，屏障同步并发重复多轮 I1 的 Claim 与 I2 的 Register，断言以事务提交顺序线性化：Register(I2) 先提交时 I1 的 Claim 回滚 409 `STALE_INCARNATION` 且不产生 attempt/lease/`quota_reservations`；Claim(I1) 先提交时其 Lease 在注册后对 I1 失效；无死锁、无配额泄漏、`VerifyQuotaInvariants` 通过（Release Gate）
-- [ ] 8.26 RH-M1-027 Late Complete After Lease Expiration：Reconciler 将 attempt 标记 `lease_expired` 并删 lease 后，原 Daemon 持旧 token 发送 Complete（含不同 outcome/指纹），断言返回 409 `STALE_LEASE`、不写入 `result_fingerprint`、无事件、配额不重复释放
-- [ ] 8.27 RH-M1-028 Quota Limit Reduction：`in_use=8`/`limit=10` 时把 `limit` 降至 5 成功；既有 Lease 的 heartbeat/complete 正常；新 Claim 返回 204 且 `quota_reservations` 不增加；既有任务完成/回收后 `in_use` 自然下降，低于 limit 后可再 Claim；`VerifyQuotaInvariants` 通过（Release Gate）
-- [ ] 8.28 RH-M1-029 Current Attempt Lifecycle：Task 经 Complete 重试、取消确认、Reconciler 回收进入 `retry_wait`/`queued`/终态后，断言 `tasks.current_attempt_id IS NULL` 与删除 lease 同事务生效、`attempts` 保留全部历史、快照 `current_attempt=null` 且 `latest_attempt` 指向最近 attempt（Release Gate）
-- [ ] 8.29 RH-M1-030 Secret Rotation After Claim Settlement：以 key_version=1 签发 Lease 并终结（或回收）；移除 key_version=1 密钥仅保留 k2 启动 API 成功（无有效 lease 引用 k1）；重放该历史 `request_id` 返回 409 `CLAIM_SETTLED`（或 `CLAIM_EXPIRED`），不签发 token、不恢复所有权
+- [x] 8.1 RH-002 并发原子 Claim：100 queued / 20 并发 / 3 进程 Claim，重复轮次，断言无重复无双 Lease、总数=100、无丢失；另加同 request_id 20 并发只建 1 个 attempt 且仅一条 `claim_requests` 与一组 `quota_reservations`（其余请求走前置判定/advisory lock + 只读重放，不产生额外 Task 锁或配额写入）
+- [x] 8.2 RH-007 幂等提交与响应丢失：同 key 同 payload 重放同一任务、不同 payload 409 `IDEMPOTENCY_CONFLICT`、20 并行重复只建 1 任务；验证 canonical hash（键序/空白不影响）与保留期字段
+- [x] 8.3 RH-009 并发配额不超售：`provider:x=1` + 20 并发 Claim，任意时刻有效 lease ≤1，完成后 `in_use=0` 且 `quota_reservations` 为空；断言失败/回收路径不泄漏、Complete 与 Reconciler 竞争时释放仅一次、`VerifyQuotaInvariants` 通过
+- [x] 8.4 RH-004 旧执行者 Fencing：A 持 epoch=1 心跳暂停 → TTL 过期 → `ReconcileOnce` → B 取得 epoch=2；A 的 heartbeat/start/complete 全部 409 `STALE_LEASE`（或 `STALE_INCARNATION`）；B 完成且任务终态一致
+- [x] 8.5 RH-003 Daemon SIGKILL 服务端部分：长任务 FakeDaemon 领取后停止心跳，短 TTL 到期后 `ReconcileOnce`，断言旧 attempt `lease_expired`、新 attempt epoch 递增、不超过 max_attempts、重试在预期周期内可领取
+- [x] 8.6 RH-006 超时与 Retry Policy：固定 seed 下连续 `failed(timeout)` 三次，断言 attempt 数=3、仅出现 30s/120s 两档 ±20% 区间（`jitter_ms` 带符号且 `next_run_at` 匹配）、`retry_wait→queued` 提升后可再领取、最终 `failed`；另验证 `max_attempts=5` 时第三档封顶 300s
+- [x] 8.7 RH-010 Lease 边界与时钟偏差：短 TTL 下到期前后 heartbeat 只有一方成功；FakeDaemon 配置时钟偏移不改变任何服务端判定
+- [x] 8.8 RH-011 完成与取消竞争：屏障同时发送 complete 与 cancel 重复多轮，断言每轮唯一终态（succeeded 或 cancelled）、无双终态、配额只释放一次、冲突方响应合法；取消意图提交后迟到 same-attempt 成功 Complete 只得到当前快照或 409，不得覆盖
+- [x] 8.9 RH-013 服务端事件持久化与游标恢复：状态转换审计事件 `task_seq` 连续、`after_seq` 断线恢复无缺口无重复、`after_seq` 超界返回空；校验非法转移/伪造所有权不产生事件；并发 Claim/Complete 下 `task_seq` 由行计数器分配无重复；断言 `payload` 仅含固定白名单字段（不含 instruction/token）
+- [x] 8.10 安全与认证集成用例：无/错/过期/撤销 token 401、角色越权 403、伪造 `daemon_id` 403 `DAEMON_IDENTITY_MISMATCH`、未注册 Claim 409 `DAEMON_NOT_REGISTERED`、恶意 repo_url/ref/超长 instruction 422、请求体超限 413、token 不出现在任何日志输出中、快照不含 instruction 正文
+- [x] 8.11 API 重启不丢任务：创建并领取任务后重启 API 进程集群，断言未终结任务状态、attempt、lease 仍可被正确 Claim/Complete/Reconcile
+- [x] 8.12 RH-M1-015 Claim 响应丢失重放：Claim 提交后丢弃响应，同 daemon 同 request_id 同参数重放返回 200 同 attempt_id/epoch/expires_at/token，attempt 与配额无新增；改 incarnation 或改参数重放分别 409 `CLAIM_REQUEST_CONFLICT`
+- [x] 8.13 RH-M1-016 Lease 重分配后旧请求不能恢复所有权：A 的 Claim 提交后过期被回收、B 以新 epoch 领取，A 以旧 request_id 重放得到 409 `CLAIM_EXPIRED`（任务已被 B 终结则 `CLAIM_SETTLED`），不签发 Lease、不改变任务/配额/事件，且 A 旧 token 的 heartbeat/start/complete 全部 409
+- [x] 8.14 RH-M1-017 Complete vs Reconciler 唯一权威结果：屏障同时触发 Complete 与 `ReconcileOnce` 多轮，断言每个 attempt 只一个终态、只有一个权威结果被写入、配额只释放一次、`result_fingerprint` 幂等重放一致（返回原始结果信封）、无事件重复；回收先提交时迟到 Complete 返回 409 `STALE_LEASE` 且不写入 `result_fingerprint`
+- [x] 8.15 RH-M1-018 Cancel vs Claim 不可绕过：queued 任务在 cancel 与多进程 Claim 同时到达的多轮竞争下，若 cancel 获胜则永不进入 leased/running；若 Claim 先行则进入 cancelling 且 Start 返回 409 `CANCELLATION_REQUESTED`；`retry_wait` 任务 cancel 直接 `cancelled` 200
+- [x] 8.16 RH-M1-019 事务冲突分类处理与重试：注入 40001/40P01（真实高并发竞争或故障钩子），断言有界重试 3 次内成功且 attempt 数不变、重试耗尽返回 503 `TX_CONFLICT_RETRY_EXHAUSTED` 且同 request_id 后续重试幂等；人为制造 `(task_id, attempt_no)` 或 `events(task_id, task_seq)` 唯一冲突断言 500 `INTERNAL` 且不盲目重试
+- [x] 8.17 取消中任务 Lease 过期：任务处于 `cancelling`，Daemon 停止心跳至 TTL 过期，`ReconcileOnce` 后断言 attempt `lease_expired`、任务 `failed(error_code=cancel_unconfirmed)` 不可重试、`termination_confirmed=false`、`execution_cleanup_status='unknown'`、事件含 `termination_confirmed=false`，绝不自动转 `cancelled`
+- [x] 8.18 取消后的 Complete 裁决：对 `cancelling` 任务（分别覆盖 attempt 为 `leased` 与 `running`）以 `termination_result` = `graceful`/`forced`（→ `cancelled`+`confirmed`）、`already_exited`（→ `cancelled`+`not_required`）、`kill_failed`（→ `failed(kill_failed)`+`failed` 且 daemon `quarantined`）、缺失（422 `TERMINATION_RESULT_REQUIRED`）调用 Complete
+- [x] 8.19 RH-M1-020 Claim 成功但未 Start 时响应丢失重放：Claim 提交后不 Start、丢弃响应，重放同一请求返回 200 同一 Lease 且 `expires_at`/epoch 不变、attempt/quota_reservations 不增加；任务转为 `cancelling` 后重放返回 `cancel_requested=true` 且 Start 被拒（Release Gate）
+- [x] 8.20 RH-M1-021 Daemon 重启 incarnation 改变：I1 注册并领取任务后 I2 注册接管，I1 的 heartbeat/start/complete 返回 409 `STALE_INCARNATION` 且不改变状态，旧 Lease 到期由 `ReconcileOnce` 回收，I2 新 Claim 创建新 attempt 且不继承旧 Lease；I2 用旧 attempt token 发送原 Complete 返回 409 `STALE_LEASE`（不返回原始结果信封）、I1 重放返回 409 `STALE_INCARNATION`，I2 通过管理面 `GET /v1/tasks/{id}` 快照（`latest_attempt`）可只读获取历史结果（Release Gate）
+- [x] 8.21 RH-M1-022 配额配置变更后按原始预占作用域释放：Claim 后修改配额配置（新增 provider 行/调整 global limit），Complete 后断言按 `quota_reservations` 原始作用域回减、`in_use` 回到预期、`VerifyQuotaInvariants` 通过
+- [x] 8.22 RH-M1-023 Claim/Complete/Reconciler 并发：多进程多轮并发 Claim、Complete、Cancel 与 `ReconcileOnce`，断言无未处理死锁/序列化残留、无锁等待、无配额泄漏、`VerifyQuotaInvariants` 通过、每任务至多一个权威 Lease；多实例并发写入期间某实例执行 `VerifyQuotaInvariants` 不因跨语句快照误报（真实不一致仍 fail fast）（Release Gate）
+- [x] 8.23 RH-M1-024 Lease 到期边界锁等待：独立连接持 Task 行锁至 `expires_at` 之后释放，等待中的 heartbeat/start/complete 以 `clock_timestamp()` 判定过期返回 409 `STALE_LEASE`，不修改状态（Release Gate）
+- [x] 8.24 RH-M1-025 Secret Rotation during active Lease：key_version=1 签发的有效 Lease 在部署为 key_version=2（保留 previous=1）后仍可 heartbeat/complete，新 Claim 使用 key_version=2；移除 previous 且仍有旧 lease 时启动自检失败（或重放返回 409 `CLAIM_REPLAY_UNAVAILABLE`）
+- [x] 8.25 RH-M1-026 Register vs Claim Race：I1 已注册，屏障同步并发重复多轮 I1 的 Claim 与 I2 的 Register，断言以事务提交顺序线性化：Register(I2) 先提交时 I1 的 Claim 回滚 409 `STALE_INCARNATION` 且不产生 attempt/lease/`quota_reservations`；Claim(I1) 先提交时其 Lease 在注册后对 I1 失效；无死锁、无配额泄漏、`VerifyQuotaInvariants` 通过（Release Gate）
+- [x] 8.26 RH-M1-027 Late Complete After Lease Expiration：Reconciler 将 attempt 标记 `lease_expired` 并删 lease 后，原 Daemon 持旧 token 发送 Complete（含不同 outcome/指纹），断言返回 409 `STALE_LEASE`、不写入 `result_fingerprint`、无事件、配额不重复释放
+- [x] 8.27 RH-M1-028 Quota Limit Reduction：`in_use=8`/`limit=10` 时把 `limit` 降至 5 成功；既有 Lease 的 heartbeat/complete 正常；新 Claim 返回 204 且 `quota_reservations` 不增加；既有任务完成/回收后 `in_use` 自然下降，低于 limit 后可再 Claim；`VerifyQuotaInvariants` 通过（Release Gate）
+- [x] 8.28 RH-M1-029 Current Attempt Lifecycle：Task 经 Complete 重试、取消确认、Reconciler 回收进入 `retry_wait`/`queued`/终态后，断言 `tasks.current_attempt_id IS NULL` 与删除 lease 同事务生效、`attempts` 保留全部历史、快照 `current_attempt=null` 且 `latest_attempt` 指向最近 attempt（Release Gate）
+- [x] 8.29 RH-M1-030 Secret Rotation After Claim Settlement：以 key_version=1 签发 Lease 并终结（或回收）；移除 key_version=1 密钥仅保留 k2 启动 API 成功（无有效 lease 引用 k1）；重放该历史 `request_id` 返回 409 `CLAIM_SETTLED`（或 `CLAIM_EXPIRED`），不签发 token、不恢复所有权
 
 ## 9. 部署与收尾
 

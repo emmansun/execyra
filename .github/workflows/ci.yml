@@ -58,6 +58,10 @@ env:
   TEST_DATABASE_URL: postgres://execyra:execyra@localhost:5432/execyra_test?sslmode=disable
   EXECYRA_TEST_MODE: ${{ inputs.mode || (github.event_name == 'schedule' && 'heavy') || 'default' }}
   EXECYRA_TEST_SEED: ${{ inputs.seed || '20261229' }}
+  # CI reaches PostgreSQL through TEST_DATABASE_URL (pg.New returns before the
+  # Docker fallback), so this is defensive: if that env ever regresses, the
+  # Docker provider unavailable path must fail instead of silently skipping.
+  EXECYRA_REQUIRE_DOCKER: "1"
   GOPROXY: https://proxy.golang.org,direct
   GOTOOLCHAIN: auto
 
@@ -191,6 +195,19 @@ jobs:
         run: |
           set -o pipefail
           go test -count=1 -timeout 120m -v ./test/integration/... 2>&1 | tee integration.log
+          # Release Gate evidence must not be empty-green: any skipped test (for
+          # example a lost TEST_DATABASE_URL) or a structured result=skip fails
+          # the job even though go test itself exits 0 on skips.
+          if grep -qE '^[[:space:]]*--- SKIP' integration.log; then
+            echo "::error::integration suite skipped tests; SKIP is not allowed"
+            grep -nE '^[[:space:]]*--- SKIP' integration.log
+            exit 1
+          fi
+          if grep -q '"result":"skip"' integration.log; then
+            echo "::error::structured case result emitted result=skip"
+            grep -n '"result":"skip"' integration.log
+            exit 1
+          fi
 
       - name: Publish EXECYRA_CASE_RESULT summary
         if: always()
@@ -261,6 +278,16 @@ jobs:
         run: |
           set -o pipefail
           go test -race -count=1 -timeout 150m -v ./test/integration/... 2>&1 | tee integration-race.log
+          if grep -qE '^[[:space:]]*--- SKIP' integration-race.log; then
+            echo "::error::integration -race suite skipped tests; SKIP is not allowed"
+            grep -nE '^[[:space:]]*--- SKIP' integration-race.log
+            exit 1
+          fi
+          if grep -q '"result":"skip"' integration-race.log; then
+            echo "::error::structured -race case result emitted result=skip"
+            grep -n '"result":"skip"' integration-race.log
+            exit 1
+          fi
 
       - name: Upload integration -race log
         if: always()

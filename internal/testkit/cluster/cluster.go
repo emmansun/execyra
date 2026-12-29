@@ -15,8 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/emmansun/execyra/internal/testkit/pg"
 )
@@ -88,6 +91,116 @@ func StartClusterWithConfig(t *testing.T, db *pg.DB, n int, cfg Config) *Cluster
 		}
 	})
 	return c
+}
+
+// StartClusterExpectStartupFailure launches one execyra-api process with cfg
+// and waits for it to exit on its own. It is meant for startup self-check
+// failures (for example VerifyLeaseKeyInvariants rejecting an active lease
+// signed with a removed key version): the returned string is the combined
+// stdout/stderr logs and the error is the cmd.Wait result (non-nil for a
+// non-zero exit). If the process is still running after StartTimeout it is
+// killed and the test fails, because a node that stays up means the expected
+// startup failure did not happen. A cleanup safety net kills the process if
+// the test panics or fails before the wait completes.
+func StartClusterExpectStartupFailure(t *testing.T, db *pg.DB, cfg Config) (string, error) {
+	t.Helper()
+	if db == nil {
+		t.Fatalf("cluster: db is required")
+	}
+	if db.DSN == "" {
+		t.Fatalf("cluster: db.DSN is required")
+	}
+	normalized, err := normalizeConfig(cfg)
+	if err != nil {
+		t.Fatalf("cluster: invalid config: %v", err)
+	}
+	binaryPath, err := ensureBinary(normalized.BinaryPath)
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	if _, err := os.Stat(binaryPath); err != nil {
+		t.Fatalf("cluster: binary %q is not usable: %v", binaryPath, err)
+	}
+
+	c := &Cluster{DB: db, cfg: normalized, binaryPath: binaryPath}
+	addr, err := allocateListenAddr(nil)
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	cmd := exec.Command(binaryPath, c.nodeArgs()...)
+	cmd.Env = c.nodeEnv(addr)
+	logs := &pg.LogBuffer{}
+	cmd.Stdout = logs
+	cmd.Stderr = logs
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cluster: start process: %v", err)
+	}
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		done <- err
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-exited:
+			return
+		default:
+		}
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Logf("cluster: cleanup kill startup-failure process: %v", err)
+		}
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Logf("cluster: startup-failure process did not exit after cleanup kill")
+		}
+	})
+
+	timer := time.NewTimer(normalized.StartTimeout)
+	defer timer.Stop()
+	select {
+	case waitErr := <-done:
+		return logs.String(), waitErr
+	case <-timer.C:
+		killErr := cmd.Process.Kill()
+		var waitErr error
+		waitTimer := time.NewTimer(10 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case waitErr = <-done:
+		case <-waitTimer.C:
+			t.Fatalf("cluster: process did not exit within %s or after kill (expected startup failure); kill=%v; logs: %s",
+				normalized.StartTimeout, killErr, logs.String())
+			return "", nil
+		}
+		if killErr != nil || !terminatedByKill(waitErr) {
+			// The process exited on its own right at the timeout boundary
+			// (Kill found it already gone, or the wait status shows a natural
+			// exit): report that real exit instead of a misleading "still
+			// running" failure.
+			return logs.String(), waitErr
+		}
+		t.Fatalf("cluster: process did not exit within %s (expected startup failure); kill=%v wait=%v; logs: %s",
+			normalized.StartTimeout, killErr, waitErr, logs.String())
+		return "", nil
+	}
+}
+
+// terminatedByKill reports whether waitErr indicates the process ended because
+// of our Kill call. On Unix SIGKILL surfaces as exit code -1; on Windows
+// TerminateProcess reports a non-negative code and a successful Kill already
+// proves the process was still alive at the deadline.
+func terminatedByKill(waitErr error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return exitErr.ExitCode() == -1
 }
 
 // Size returns the number of nodes in the cluster.

@@ -403,6 +403,73 @@ func TestResultWithoutAssertionsHasEmptyArrayAndGuarantees(t *testing.T) {
 	}
 }
 
+func TestStartCaseSkipEmitsSkipResult(t *testing.T) {
+	t.Setenv(compete.EnvRounds, "2")
+	t.Setenv(compete.EnvSeed, "99")
+	t.Setenv(compete.EnvMode, "")
+
+	var (
+		buf     bytes.Buffer
+		started *compete.Case
+	)
+	t.Run("skipped", func(t *testing.T) {
+		c := compete.StartCase(t, "CASE-SKIP")
+		c.SetOutput(&buf)
+		c.Assert("setup assertion", true, "ok", "D1")
+		started = c
+		t.Skip("no database available")
+	})
+	if started == nil {
+		t.Fatalf("subtest did not run")
+	}
+	// A skipped test must never emit result "pass": Release Gate evidence is
+	// built from these structured lines.
+	res := started.Result()
+	if res.Result != compete.ResultSkip {
+		t.Fatalf("result after skipped subtest = %q, want %q", res.Result, compete.ResultSkip)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], compete.ResultPrefix) {
+		t.Fatalf("output = %q, want single prefixed result line", buf.String())
+	}
+	if strings.Contains(buf.String(), `"result":"pass"`) {
+		t.Fatalf("skipped test emitted result pass: %s", buf.String())
+	}
+	var decoded compete.CaseResult
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(lines[0], compete.ResultPrefix)), &decoded); err != nil {
+		t.Fatalf("decode skip result: %v", err)
+	}
+	if decoded.Result != compete.ResultSkip || decoded.CaseID != "CASE-SKIP" ||
+		decoded.Rounds != 2 || decoded.Seed != 99 || len(decoded.Assertions) != 1 {
+		t.Fatalf("decoded skip result = %+v", decoded)
+	}
+}
+
+func TestCaseRunPropagatesSubtestSkip(t *testing.T) {
+	c := compete.NewCase(compete.Config{CaseID: "CASE-SUBTEST-SKIP", Rounds: 1, Seed: 7})
+	var buf bytes.Buffer
+	c.SetOutput(&buf)
+	c.Run(t, "skipped", func(t *testing.T) {
+		c.Assert("subtest setup", true, "ok", "D1")
+		t.Skip("dependency unavailable")
+	})
+	if res := c.Result(); res.Result != compete.ResultSkip {
+		t.Fatalf("result after skipped subtest = %q, want %q", res.Result, compete.ResultSkip)
+	}
+	if res := c.Emit(); res.Result != compete.ResultSkip || !strings.Contains(buf.String(), `"result":"skip"`) {
+		t.Fatalf("emitted result = %+v, output = %q", res, buf.String())
+	}
+
+	// A passing subtest must not mark the case skipped.
+	ok := compete.NewCase(compete.Config{CaseID: "CASE-SUBTEST-PASS", Rounds: 1, Seed: 8})
+	ok.Run(t, "passing", func(t *testing.T) {
+		ok.Assert("subtest assertion", true, "ok", "INV-01")
+	})
+	if res := ok.Result(); res.Result != compete.ResultPass {
+		t.Fatalf("result after passing subtest = %q, want %q", res.Result, compete.ResultPass)
+	}
+}
+
 func TestStartCaseLoadsConfigAndAutoEmits(t *testing.T) {
 	t.Setenv(compete.EnvRounds, "2")
 	t.Setenv(compete.EnvSeed, "99")

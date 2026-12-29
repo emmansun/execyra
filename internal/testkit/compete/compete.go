@@ -49,10 +49,13 @@ const (
 	ModeStress  = "stress"
 )
 
-// Structured result constants.
+// Structured result constants. ResultSkip marks a bound test that was skipped
+// (for example when no database is available); it must never masquerade as a
+// passing Release Gate result.
 const (
 	ResultPass     = "pass"
 	ResultFail     = "fail"
+	ResultSkip     = "skip"
 	ResultPrefix   = "EXECYRA_CASE_RESULT "
 	TargetM1       = "M1"
 	TargetM2       = "M2"
@@ -351,6 +354,7 @@ type Case struct {
 
 	mu         sync.Mutex
 	assertions []Assertion
+	skipped    bool
 	started    time.Time
 	output     io.Writer
 	emitted    bool
@@ -373,7 +377,8 @@ func NewCase(cfg Config) *Case {
 }
 
 // StartCase loads the case configuration from the process environment, creates
-// a Case bound to t, and registers cleanup that emits the structured result.
+// a Case bound to t, and registers cleanup that emits the structured result
+// (including result "skip" when t was skipped without failing).
 func StartCase(t *testing.T, caseID string) *Case {
 	t.Helper()
 	cfg, err := LoadConfig(caseID)
@@ -394,6 +399,23 @@ func (c *Case) Seed() int64 { return c.cfg.Seed }
 
 // Rounds returns the configured round count.
 func (c *Case) Rounds() int { return c.cfg.Rounds }
+
+// Run executes fn as a subtest of t and records the subtest's skip state on
+// the Case. t.Skipped() is not visible on the parent test, so a case whose
+// subtests own the fixture setup must use Case.Run instead of t.Run; otherwise
+// a run where every subtest skips would emit result "pass".
+func (c *Case) Run(t *testing.T, name string, fn func(t *testing.T)) bool {
+	return t.Run(name, func(t *testing.T) {
+		defer func() {
+			if t.Skipped() {
+				c.mu.Lock()
+				c.skipped = true
+				c.mu.Unlock()
+			}
+		}()
+		fn(t)
+	})
+}
 
 // SetOutput redirects structured result output (nil restores os.Stdout).
 func (c *Case) SetOutput(w io.Writer) {
@@ -445,7 +467,8 @@ func (c *Case) Fail(name, detail string, refs ...string) {
 }
 
 // Result returns the current structured result without emitting it. The result
-// is "fail" when any recorded assertion failed or the bound test has failed.
+// is "fail" when any recorded assertion failed or the bound test has failed,
+// "skip" when the bound test was skipped without failing, and "pass" otherwise.
 func (c *Case) Result() CaseResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -466,8 +489,15 @@ func (c *Case) buildResultLocked() CaseResult {
 	assertions := make([]Assertion, len(c.assertions))
 	copy(assertions, c.assertions)
 	result := ResultPass
-	if !passed {
+	switch {
+	case !passed:
 		result = ResultFail
+	case (c.t != nil && c.t.Skipped()) || c.skipped:
+		// A skipped test or skipped subtest (for example no database
+		// available) must not emit a passing gate result: fail wins over skip,
+		// matching how the testing package accounts for a test that fails and
+		// is then skipped.
+		result = ResultSkip
 	}
 	return CaseResult{
 		CaseID:     c.cfg.CaseID,

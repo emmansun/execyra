@@ -5,9 +5,11 @@
 //   - TEST_DATABASE_URL set: use that PostgreSQL instance (schema-per-test).
 //   - otherwise: start one fixed postgres:16.4-alpine container per test
 //     binary via testcontainers-go, shared by all tests (schema-per-test).
-//     Tests are skipped only when the Docker provider is unavailable; any
-//     other container startup failure fails the test. Test packages should
-//     call TerminateShared from TestMain for deterministic cleanup.
+//     Tests are skipped only when the Docker provider is unavailable and
+//     EXECYRA_REQUIRE_DOCKER is not "1"; any other container startup failure
+//     fails the test. With EXECYRA_REQUIRE_DOCKER=1 a missing Docker provider
+//     fails the test too, preventing an all-skip green run. Test packages
+//     should call TerminateShared from TestMain for deterministic cleanup.
 //
 // Every fixture creates its own schema, sets search_path on the connection
 // pool, and drops the schema on cleanup, so tests never share state.
@@ -69,8 +71,13 @@ func sharedContainer(t *testing.T) (string, error) {
 	}
 	// Skip (via t.Skipf, which runs deferred unlocks) only when Docker/the
 	// provider is clearly unavailable; Skip is never cached so a later test
-	// can still start the container if the provider recovers.
-	testcontainers.SkipIfProviderIsNotHealthy(t)
+	// can still start the container if the provider recovers. Setting
+	// EXECYRA_REQUIRE_DOCKER=1 disables the skip so a missing Docker provider
+	// surfaces as a startContainer error (t.Fatalf) instead of an all-skip
+	// green run.
+	if os.Getenv("EXECYRA_REQUIRE_DOCKER") != "1" {
+		testcontainers.SkipIfProviderIsNotHealthy(t)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), containerStartupTimeout)
 	defer cancel()
 	container, dsn, err := startContainer(ctx)
@@ -114,7 +121,8 @@ type DB struct {
 }
 
 // New creates an isolated empty schema and a pool connected to it.
-// If TEST_DATABASE_URL is unset and Docker is unavailable, the test is skipped.
+// If TEST_DATABASE_URL is unset and Docker is unavailable, the test is skipped
+// unless EXECYRA_REQUIRE_DOCKER=1 is set.
 func New(t *testing.T) *DB {
 	t.Helper()
 
