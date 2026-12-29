@@ -94,6 +94,6 @@
 
 ## 9. 部署与收尾
 
-- [ ] 9.1 编写 `deploy/compose/docker-compose.yml`（PostgreSQL 固定版本 + `execyra-api` 构建与必要环境变量示例，注明所有实例共享 `LEASE_SECRET*`/`LEASE_KEY_VERSION` 与非本地 TLS 要求）与最小 Dockerfile；部署说明注明禁止以 drop schema 作为常规回滚手段，生产恢复采用备份/PITR 或经评审的迁移方案
+- [x] 9.1 编写 `deploy/compose/docker-compose.yml`（PostgreSQL 固定版本 + `execyra-api` 构建与必要环境变量示例，注明所有实例共享 `LEASE_SECRET*`/`LEASE_KEY_VERSION` 与非本地 TLS 要求）与最小 Dockerfile；部署说明注明禁止以 drop schema 作为常规回滚手段，生产恢复采用备份/PITR 或经评审的迁移方案
 - [ ] 9.2 运行完整校验：`go build ./...`、`go vet ./...`、`go test ./...`、`go test -race ./internal/...`、集成套件默认轮次全部通过，记录所用 seed/镜像版本
-- [ ] 9.3 对照 M1 交付门槛自查 **G1 服务端验收**（RH-002/004/009/011 + RH-M1-015..030 服务端部分，含 Release Gate RH-M1-020/021/023/024/026/027/028/029）与 **G2 服务端恢复部分**（RH-003/006/010）逐条断言已覆盖；在测试报告中分别标注"至多一个权威 Lease（M1 已验证）"与"至多一个运行中 Agent 进程（M2 目标）"；列出物理执行相关 G1/G2 余项、G3/G5/G6 与 G4 CLI 日志追踪等遗留到 M2–M4 的项
+- [x] 9.3 对照 M1 交付门槛自查 **G1 服务端验收**（RH-002/004/009/011 + RH-M1-015..030 服务端部分，含 Release Gate RH-M1-020/021/023/024/026/027/028/029）与 **G2 服务端恢复部分**（RH-003/006/010）逐条断言已覆盖；在测试报告中分别标注"至多一个权威 Lease（M1 已验证）"与"至多一个运行中 Agent 进程（M2 目标）"；列出物理执行相关 G1/G2 余项、G3/G5/G6 与 G4 CLI 日志追踪等遗留到 M2–M4 的项

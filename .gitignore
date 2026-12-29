@@ -33,3 +33,6 @@ go.work.sum
 # .idea/
 # .vscode/
 .qoder/
+
+# Local TLS material for the compose example (deploy/compose/README.md)
+deploy/compose/tls/

@@ -1,0 +1,85 @@
+# execyra M1 reference deployment: PostgreSQL 16.4 + one execyra-api instance.
+#
+# Operational rules (details in deploy/compose/README.md):
+# - Every execyra-api instance MUST share identical EXECYRA_LEASE_SECRET* and
+#   EXECYRA_LEASE_KEY_VERSION values; otherwise lease tokens issued by one
+#   instance cannot be verified by another.
+# - A non-local listen address MUST use TLS. This example listens on :8443
+#   with certificate/key files mounted from ./tls (see README.md for how to
+#   generate them). Plaintext is only accepted on loopback (127.0.0.1 / ::1).
+# - Dropping the schema is NOT a supported routine rollback mechanism; use
+#   database backups / PITR or a reviewed forward migration plan instead.
+services:
+  postgres:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-execyra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-execyra}
+      POSTGRES_DB: ${POSTGRES_DB:-execyra}
+    volumes:
+      - execyra-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  execyra-api:
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Applies pending migrations at startup (goose embed). In production,
+    # prefer running migrations as an explicit reviewed step before rollout.
+    command: ["--migrate"]
+    environment:
+      # POSTGRES_PASSWORD is interpolated into the DSN as-is: keep it URL-safe
+      # (no @ : / ? # %) or override EXECYRA_DATABASE_URL directly. The
+      # default credentials are for local evaluation only.
+      EXECYRA_DATABASE_URL: "postgres://${POSTGRES_USER:-execyra}:${POSTGRES_PASSWORD:-execyra}@postgres:5432/${POSTGRES_DB:-execyra}?sslmode=disable"
+      EXECYRA_LISTEN_ADDR: ":8443"
+      # Non-local listen addresses require TLS: terminate TLS here or in a
+      # reverse proxy in front of every instance.
+      EXECYRA_TLS_CERT_FILE: "/etc/execyra/tls/tls.crt"
+      EXECYRA_TLS_KEY_FILE: "/etc/execyra/tls/tls.key"
+      # Lease signing keys: at least 32 bytes, REQUIRED, shared by all
+      # instances together with EXECYRA_LEASE_KEY_VERSION.
+      EXECYRA_LEASE_SECRET: "${EXECYRA_LEASE_SECRET:?set a 32+ byte EXECYRA_LEASE_SECRET}"
+      EXECYRA_LEASE_KEY_VERSION: "1"
+      # Rotation window (optional): bump EXECYRA_LEASE_KEY_VERSION (for example
+      # to 2) and EXECYRA_LEASE_SECRET to the new key, then keep the old key as
+      # previous while leases signed with it are still active. The previous
+      # version must be lower than the current version; setting both to 1 is
+      # rejected at startup.
+      # EXECYRA_LEASE_KEY_VERSION: "2"
+      # EXECYRA_LEASE_SECRET_PREVIOUS: "${EXECYRA_LEASE_SECRET_PREVIOUS:-}"
+      # EXECYRA_LEASE_PREVIOUS_KEY_VERSION: "1"
+      EXECYRA_LEASE_TTL: "60s"
+      EXECYRA_RECONCILER_INTERVAL: "10s"
+      EXECYRA_MAX_ATTEMPTS_DEFAULT: "3"
+      EXECYRA_RETRY_ON_PROCESS_EXIT: "true"
+      EXECYRA_IDEMPOTENCY_RETENTION: "24h"
+      # Quota limits; the database is the runtime authority. Startup only
+      # inserts missing scopes unless EXECYRA_QUOTA_SYNC=true.
+      EXECYRA_QUOTA_GLOBAL: "16"
+      EXECYRA_QUOTA_PROVIDER_QODER: "4"
+      EXECYRA_QUOTA_PROVIDER_CLAUDE: "4"
+      EXECYRA_QUOTA_PROVIDER_CODEX: "4"
+      EXECYRA_QUOTA_SYNC: "false"
+      EXECYRA_ENABLED_PROVIDERS: "qoder,claude,codex"
+      EXECYRA_REPO_ALLOWLIST: "${EXECYRA_REPO_ALLOWLIST:-github.com}"
+      # Bootstrap tokens are stored hash-only; supply them via the environment
+      # and never commit real values.
+      EXECYRA_BOOTSTRAP_MANAGEMENT_TOKEN: "${EXECYRA_BOOTSTRAP_MANAGEMENT_TOKEN:-}"
+      EXECYRA_BOOTSTRAP_DAEMON_TOKENS: "${EXECYRA_BOOTSTRAP_DAEMON_TOKENS:-}"
+    volumes:
+      - ./tls:/etc/execyra/tls:ro
+    ports:
+      - "8443:8443"
+    restart: unless-stopped
+
+volumes:
+  execyra-pgdata:

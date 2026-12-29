@@ -384,7 +384,7 @@ func TestRH_M1_023_ConcurrentClaimCompleteReconciler(t *testing.T) {
 	assertCurrentAttemptConsistency(t, db, "8.22 final")
 
 	// A real quota mismatch must still fail fast in VerifyQuotaInvariants.
-	t.Run("true_mismatch_fail_fast", func(t *testing.T) {
+	c.Run(t, "true_mismatch_fail_fast", func(t *testing.T) {
 		db2, _ := startTestAPI(t, pgapi.APIConfig{})
 		if affected := dbExec(t, db2,
 			`UPDATE quotas SET in_use = in_use + 1 WHERE scope_key = 'global'`); affected != 1 {

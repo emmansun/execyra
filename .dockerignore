@@ -1,0 +1,5 @@
+.git
+.qoder
+*.docx
+Designer.png
+deploy/compose/tls

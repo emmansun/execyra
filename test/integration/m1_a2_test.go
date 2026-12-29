@@ -491,7 +491,8 @@ func TestRH_M1_018_CancelVsClaimNoBypass(t *testing.T) {
 // attempts(task_id, attempt_no) or events(task_id, task_seq) map to 500
 // INTERNAL without blind retries and roll back the whole transaction.
 func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
-	t.Run("claim_requests_40001_retried", func(t *testing.T) {
+	c := compete.StartCase(t, "RH-019")
+	c.Run(t, "claim_requests_40001_retried", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{})
 		taskID, _ := seedQueuedTask(t, db, pg.DefaultProvider, 3, 0)
 		inc := uuid.New()
@@ -517,6 +518,9 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		if got := sequenceFaultCount(t, db, faultName); got != 3 {
 			t.Fatalf("claim_requests inserts = %d, want 3 (initial + 2 retries)", got)
 		}
+		c.Assert("claim_requests 40001 retried within the bounded loop",
+			sequenceFaultCount(t, db, faultName) == 3 && lease.TaskStatus == "leased" && lease.AttemptNo == 1,
+			fmt.Sprintf("inserts=%d lease_status=%s attempt_no=%d", sequenceFaultCount(t, db, faultName), lease.TaskStatus, lease.AttemptNo), "RH-019")
 		requireCounts(t, db, 1, 1, 1, 2, 1, "after 40001 retried claim")
 		taskRow := requireTaskStatus(t, db, taskID, "leased", "after 40001 retried claim")
 		if !taskRow.CurrentAttemptID.Valid || taskRow.CurrentAttemptID.UUID != lease.AttemptID ||
@@ -530,7 +534,7 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		assertCurrentAttemptConsistency(t, db, "after 40001 retries")
 	})
 
-	t.Run("claim_requests_40P01_retried", func(t *testing.T) {
+	c.Run(t, "claim_requests_40P01_retried", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{})
 		taskID, _ := seedQueuedTask(t, db, pg.DefaultProvider, 3, 0)
 		inc := uuid.New()
@@ -556,6 +560,9 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		if got := sequenceFaultCount(t, db, faultName); got != 2 {
 			t.Fatalf("claim_requests inserts = %d, want 2 (initial + 1 retry)", got)
 		}
+		c.Assert("claim_requests 40P01 retried within the bounded loop",
+			sequenceFaultCount(t, db, faultName) == 2 && lease.TaskStatus == "leased" && lease.AttemptNo == 1,
+			fmt.Sprintf("inserts=%d lease_status=%s attempt_no=%d", sequenceFaultCount(t, db, faultName), lease.TaskStatus, lease.AttemptNo), "RH-019")
 		requireCounts(t, db, 1, 1, 1, 2, 1, "after 40P01 retried claim")
 		taskRow := requireTaskStatus(t, db, taskID, "leased", "after 40P01 retried claim")
 		if !taskRow.CurrentAttemptID.Valid || taskRow.CurrentAttemptID.UUID != lease.AttemptID ||
@@ -569,7 +576,7 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		assertCurrentAttemptConsistency(t, db, "after 40P01 retry")
 	})
 
-	t.Run("claim_requests_40001_exhausted", func(t *testing.T) {
+	c.Run(t, "claim_requests_40001_exhausted", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{})
 		taskID, _ := seedQueuedTask(t, db, pg.DefaultProvider, 3, 0)
 		inc := uuid.New()
@@ -596,6 +603,9 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		if got := sequenceFaultCount(t, db, faultName); got != 4 {
 			t.Fatalf("claim_requests inserts = %d, want 4 (initial + 3 retries)", got)
 		}
+		c.Assert("claim_requests 40001 exhaustion stops after 3 retries with 503",
+			failRes.Status == http.StatusServiceUnavailable && sequenceFaultCount(t, db, faultName) == 4,
+			fmt.Sprintf("status=%d inserts=%d", failRes.Status, sequenceFaultCount(t, db, faultName)), "RH-019")
 		requireTaskUntouched(t, db, taskID, "queued", 0, 1, "after 503 exhaustion")
 		requireQuota(t, db, "global", 10, 0, "after 503 exhaustion")
 		requireQuota(t, db, "provider:codex", 10, 0, "after 503 exhaustion")
@@ -650,7 +660,7 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		assertCurrentAttemptConsistency(t, db, "after exhausted-claim replay")
 	})
 
-	t.Run("attempts_unique_violation", func(t *testing.T) {
+	c.Run(t, "attempts_unique_violation", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{})
 		taskID, _ := seedQueuedTask(t, db, pg.DefaultProvider, 3, 0)
 		inc := uuid.New()
@@ -678,6 +688,9 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		if got := sequenceFaultCount(t, db, faultName); got != 1 {
 			t.Fatalf("attempts inserts = %d, want 1 (no blind retry)", got)
 		}
+		c.Assert("attempts unique violation maps to 500 without blind retry",
+			failRes.Status == http.StatusInternalServerError && sequenceFaultCount(t, db, faultName) == 1,
+			fmt.Sprintf("status=%d inserts=%d", failRes.Status, sequenceFaultCount(t, db, faultName)), "RH-019")
 		requireTaskUntouched(t, db, taskID, "queued", 0, 1, "after attempts unique violation")
 		requireQuota(t, db, "global", 10, 0, "after attempts unique violation")
 		requireQuota(t, db, "provider:codex", 10, 0, "after attempts unique violation")
@@ -711,7 +724,7 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		assertCurrentAttemptConsistency(t, db, "after attempts-fault recovery")
 	})
 
-	t.Run("events_unique_violation", func(t *testing.T) {
+	c.Run(t, "events_unique_violation", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{})
 		taskID, _ := seedQueuedTask(t, db, pg.DefaultProvider, 3, 0)
 		inc := uuid.New()
@@ -738,6 +751,9 @@ func TestRH_M1_019_ClaimFaultInjection(t *testing.T) {
 		if got := sequenceFaultCount(t, db, faultName); got != 1 {
 			t.Fatalf("events inserts = %d, want 1 (no blind retry)", got)
 		}
+		c.Assert("events unique violation maps to 500 without blind retry",
+			failRes.Status == http.StatusInternalServerError && sequenceFaultCount(t, db, faultName) == 1,
+			fmt.Sprintf("status=%d inserts=%d", failRes.Status, sequenceFaultCount(t, db, faultName)), "RH-019")
 		requireTaskUntouched(t, db, taskID, "queued", 0, 1, "after events unique violation")
 		requireQuota(t, db, "global", 10, 0, "after events unique violation")
 		requireQuota(t, db, "provider:codex", 10, 0, "after events unique violation")

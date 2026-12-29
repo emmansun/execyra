@@ -12,6 +12,7 @@ import (
 
 	"github.com/emmansun/execyra/internal/events"
 	"github.com/emmansun/execyra/internal/task"
+	"github.com/emmansun/execyra/internal/testkit/compete"
 	"github.com/emmansun/execyra/internal/testkit/fakedaemon"
 	"github.com/emmansun/execyra/internal/testkit/pg"
 	"github.com/emmansun/execyra/internal/testkit/pgapi"
@@ -105,7 +106,8 @@ func requireNonDegenerateJitter(t *testing.T, jitters []int64, label string) {
 // jitter derived from the configured seed, bounded attempts, requeue
 // promotion, and a capped 300s third tier.
 func TestRH006_RetryPolicyBackoff(t *testing.T) {
-	t.Run("max_attempts_3_exhaustion", func(t *testing.T) {
+	c := compete.StartCase(t, "RH-006")
+	c.Run(t, "max_attempts_3_exhaustion", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{
 			Quotas: map[string]int{"global": 1000, "provider:codex": 1000},
 			Jitter: task.NewSeededJitter(rh006Seed),
@@ -243,9 +245,27 @@ func TestRH006_RetryPolicyBackoff(t *testing.T) {
 		requireNonDegenerateJitter(t, observedJitters, "RH-006 max_attempts=3")
 		requireDaemonNoContent(t, fd.Claim(), "claim after terminal failure")
 		assertCurrentAttemptConsistency(t, db, "RH-006 max_attempts=3")
+
+		finalRow := getTaskRow(t, db, taskID)
+		exhaustedOK := finalRow.Status == "failed" && finalRow.ErrorCode.Valid &&
+			finalRow.ErrorCode.String == "timeout" && !finalRow.CurrentAttemptID.Valid &&
+			countAttempts(t, db) == 3 && countLeases(t, db) == 0 && countReservations(t, db) == 0
+		c.Assert("max_attempts=3 terminal failure with no lease or quota leak", exhaustedOK,
+			fmt.Sprintf("status=%s error_code=%q current_attempt_set=%t attempts=%d leases=%d reservations=%d",
+				finalRow.Status, finalRow.ErrorCode.String, finalRow.CurrentAttemptID.Valid,
+				countAttempts(t, db), countLeases(t, db), countReservations(t, db)), "RH-006")
+		jitterNonZero := false
+		for _, j := range observedJitters {
+			if j != 0 {
+				jitterNonZero = true
+				break
+			}
+		}
+		c.Assert("max_attempts=3 seeded jitter non-degenerate", len(observedJitters) == 2 && jitterNonZero,
+			fmt.Sprintf("jitters=%v", observedJitters), "RH-006")
 	})
 
-	t.Run("max_attempts_5_caps_third_tier_at_300s", func(t *testing.T) {
+	c.Run(t, "max_attempts_5_caps_third_tier_at_300s", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{
 			Quotas: map[string]int{"global": 1000, "provider:codex": 1000},
 			Jitter: task.NewSeededJitter(rh006Seed),
@@ -306,6 +326,16 @@ func TestRH006_RetryPolicyBackoff(t *testing.T) {
 			t.Fatalf("RetryBaseDelay(4) = %s, want 300s", capDelay)
 		}
 		assertCurrentAttemptConsistency(t, db, "RH-006 max_attempts=5")
+		jitterNonZero := false
+		for _, j := range observedJitters {
+			if j != 0 {
+				jitterNonZero = true
+				break
+			}
+		}
+		c.Assert("max_attempts=5 third tier capped at 300s with non-degenerate jitter",
+			capDelay == 300*time.Second && len(observedJitters) == 3 && jitterNonZero,
+			fmt.Sprintf("RetryBaseDelay(4)=%s jitters=%v", capDelay, observedJitters), "RH-006")
 	})
 }
 

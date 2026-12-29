@@ -404,6 +404,10 @@ func (c *Case) Rounds() int { return c.cfg.Rounds }
 // the Case. t.Skipped() is not visible on the parent test, so a case whose
 // subtests own the fixture setup must use Case.Run instead of t.Run; otherwise
 // a run where every subtest skips would emit result "pass".
+//
+// Only the direct subtest's skip state is observed: a t.Skip inside a nested
+// t.Run is not propagated to this subtest. Subtests that nest further must use
+// Case.Run at every level so the inner skip is recorded on the Case.
 func (c *Case) Run(t *testing.T, name string, fn func(t *testing.T)) bool {
 	return t.Run(name, func(t *testing.T) {
 		defer func() {

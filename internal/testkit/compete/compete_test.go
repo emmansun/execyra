@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -492,5 +494,45 @@ func TestStartCaseLoadsConfigAndAutoEmits(t *testing.T) {
 	if res.Result != compete.ResultPass || res.CaseID != "CASE-START" ||
 		res.Seed != 99 || len(res.Assertions) != 1 {
 		t.Fatalf("result after StartCase cleanup = %+v", res)
+	}
+}
+
+// TestStartCaseFailWinsOverSkip runs itself as a helper process so a genuinely
+// failed-and-skipped test does not fail the outer test binary. The structured
+// result must be "fail": fail takes precedence over skip, matching the testing
+// package's accounting for a test that fails and is then skipped.
+func TestStartCaseFailWinsOverSkip(t *testing.T) {
+	const helperEnv = "EXECYRA_COMPETE_FAIL_SKIP_HELPER"
+	if os.Getenv(helperEnv) == "1" {
+		c := compete.StartCase(t, "CASE-FAIL-SKIP")
+		c.Assert("failing assertion", false, "boom", "INV-01")
+		t.Skip("dependency unavailable after failure")
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestStartCaseFailWinsOverSkip$", "-test.v")
+	cmd.Env = append(os.Environ(), helperEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("helper process exited cleanly, want failed test exit\n%s", out)
+	}
+	var got *compete.CaseResult
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.HasPrefix(line, compete.ResultPrefix) {
+			continue
+		}
+		var res compete.CaseResult
+		if jerr := json.Unmarshal([]byte(strings.TrimPrefix(line, compete.ResultPrefix)), &res); jerr != nil {
+			t.Fatalf("decode helper result: %v\n%s", jerr, out)
+		}
+		got = &res
+	}
+	if got == nil {
+		t.Fatalf("helper process emitted no structured result:\n%s", out)
+	}
+	if got.Result != compete.ResultFail {
+		t.Fatalf("fail+skip result = %q, want %q", got.Result, compete.ResultFail)
+	}
+	if strings.Contains(string(out), `"result":"skip"`) || strings.Contains(string(out), `"result":"pass"`) {
+		t.Fatalf("fail+skip emitted a non-fail gate result:\n%s", out)
 	}
 }

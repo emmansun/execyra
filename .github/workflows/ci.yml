@@ -11,9 +11,11 @@ name: CI
 #   integration     test/integration (tasks 8.1-8.29), default 20 rounds
 #   integration-race  test/integration with -race (dispatch only)
 #
-# Manual runs: Actions -> CI -> Run workflow, choose mode (default/heavy/stress),
+# Manual runs: Actions -> CI -> Run workflow, choose mode (default/heavy),
 # seed and whether to run the -race integration job.
 # Scheduled runs (nightly) use heavy rounds (100) with the pinned default seed.
+# compete mode "stress" (1000 rounds) is a local-only opt-in: it exceeds the
+# 120m go test timeout and the runner job timeout, so it is not offered here.
 
 on:
   push:
@@ -22,14 +24,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "compete mode: default (20 rounds), heavy (100) or stress (1000)"
+        description: "compete mode: default (20 rounds) or heavy (100)"
         required: true
         default: default
         type: choice
         options:
           - default
           - heavy
-          - stress
       seed:
         description: "EXECYRA_TEST_SEED (defaults to 20261229 for reproducibility)"
         required: false
@@ -297,3 +298,95 @@ jobs:
           path: integration-race.log
           if-no-files-found: warn
           retention-days: 14
+
+  deploy-compose:
+    name: Deploy compose smoke (task 9.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate compose file and pinned images
+        run: |
+          set -euo pipefail
+          compose="docker compose -f deploy/compose/docker-compose.yml"
+          # The required lease secret must fail closed when it is missing.
+          if $compose config -q 2>/dev/null; then
+            echo "::error::compose config must fail when EXECYRA_LEASE_SECRET is unset"
+            exit 1
+          fi
+          export EXECYRA_LEASE_SECRET="$(openssl rand -hex 32)"
+          $compose config -q
+          $compose config --images | tee images.txt
+          grep -qx 'postgres:16.4-alpine' images.txt
+
+      - name: Generate self-signed TLS certificate
+        run: |
+          set -euo pipefail
+          mkdir -p deploy/compose/tls
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout deploy/compose/tls/tls.key -out deploy/compose/tls/tls.crt \
+            -days 1 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+          # The container runs as UID 10001; on Linux hosts the bind mount
+          # preserves the host owner/mode, so the private key must be readable
+          # by that UID (same step as deploy/compose/README.md).
+          sudo chown 10001:10001 deploy/compose/tls/tls.key deploy/compose/tls/tls.crt
+          sudo chmod 0600 deploy/compose/tls/tls.key
+
+      - name: Build and start stack
+        run: |
+          set -euo pipefail
+          export EXECYRA_LEASE_SECRET="$(openssl rand -hex 32)"
+          export EXECYRA_BOOTSTRAP_MANAGEMENT_TOKEN="$(openssl rand -hex 24)"
+          docker compose -f deploy/compose/docker-compose.yml up --build -d
+
+      - name: Wait for TLS readiness and assert startup logs
+        run: |
+          set -euo pipefail
+          compose="docker compose -f deploy/compose/docker-compose.yml"
+          ready=0
+          for attempt in $(seq 1 60); do
+            code="$(curl -sk --max-time 5 -o /dev/null -w '%{http_code}' https://localhost:8443/ || true)"
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "HTTPS listener answered with HTTP $code (attempt $attempt)"
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::execyra-api did not answer over HTTPS within 120s"
+            $compose logs --no-color || true
+            exit 1
+          fi
+          logs="$($compose logs --no-color execyra-api)"
+          echo "$logs"
+          for needle in '"msg":"startup checks passed"' '"msg":"http server listening"' '"tls_enabled":true' '"migrate":true'; do
+            if ! grep -qF "$needle" <<<"$logs"; then
+              echo "::error::missing startup log marker: $needle"
+              exit 1
+            fi
+          done
+
+      - name: Save compose logs
+        if: always()
+        run: |
+          {
+            docker compose -f deploy/compose/docker-compose.yml ps || true
+            docker compose -f deploy/compose/docker-compose.yml logs --no-color || true
+          } > compose-smoke.log 2>&1
+          cat compose-smoke.log
+
+      - name: Upload compose smoke log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compose-smoke-log-${{ github.run_attempt }}
+          path: compose-smoke.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose -f deploy/compose/docker-compose.yml down -v --remove-orphans || true

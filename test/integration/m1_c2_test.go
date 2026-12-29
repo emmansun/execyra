@@ -27,10 +27,11 @@ import (
 // active is rejected by the startup self-check and makes replay fail with 409
 // CLAIM_REPLAY_UNAVAILABLE without issuing a token.
 func TestRH_M1_025_SecretRotationDuringActiveLease(t *testing.T) {
+	c := compete.StartCase(t, "RH-025")
 	s1 := []byte(pg.DefaultLeaseSecret)
 	s2 := []byte("fedcba9876543210fedcba9876543210")
 
-	t.Run("previous_key_keeps_active_lease", func(t *testing.T) {
+	c.Run(t, "previous_key_keeps_active_lease", func(t *testing.T) {
 		db, api := startTestAPI(t, pgapi.APIConfig{
 			LeaseSecret:     s1,
 			LeaseKeyVersion: 1,
@@ -126,9 +127,18 @@ func TestRH_M1_025_SecretRotationDuringActiveLease(t *testing.T) {
 		verifyLeaseKeyInvariants(t, db, api2.Config.LeaseSecrets())
 		verifyQuotaInvariants(t, db)
 		assertCurrentAttemptConsistency(t, db, "8.24 rotation")
+		c.Assert("active k1 lease completes under previous key after rotating to k2",
+			api2.Config.LeasePreviousKeyVersion == 1 && getTaskRow(t, db, task1ID).Status == "succeeded" &&
+				countLeases(t, db) == 0 && countReservations(t, db) == 0,
+			fmt.Sprintf("previous_key_version=%d task1_status=%s leases=%d reservations=%d",
+				api2.Config.LeasePreviousKeyVersion, getTaskRow(t, db, task1ID).Status,
+				countLeases(t, db), countReservations(t, db)), "RH-025")
+		c.Assert("claims after rotation are signed with key_version 2",
+			leaseRow2.KeyVersion == 2 && att2.LeaseKeyVersion == 2,
+			fmt.Sprintf("lease_key_version=%d attempt_lease_key_version=%d", leaseRow2.KeyVersion, att2.LeaseKeyVersion), "RH-025")
 	})
 
-	t.Run("removed_key_replay_unavailable", func(t *testing.T) {
+	c.Run(t, "removed_key_replay_unavailable", func(t *testing.T) {
 		db2, apiB := startTestAPI(t, pgapi.APIConfig{
 			LeaseSecret:     s1,
 			LeaseKeyVersion: 1,
@@ -252,6 +262,12 @@ func TestRH_M1_025_SecretRotationDuringActiveLease(t *testing.T) {
 		requireCounts(t, db2, 1, 1, 1, 2, 2, "after removed-key replay")
 		requireInUse(t, db2, "global", 1, "after removed-key replay")
 		requireInUse(t, db2, "provider:codex", 1, "after removed-key replay")
+		c.Assert("removed-key replay rejected with no token and no side effects",
+			replayRes.Status == http.StatusConflict && countLeases(t, db2) == 1 && countReservations(t, db2) == 2 &&
+				quotaInUse(t, db2, "global") == 1 && quotaInUse(t, db2, "provider:codex") == 1,
+			fmt.Sprintf("status=%d leases=%d reservations=%d global=%d provider:codex=%d",
+				replayRes.Status, countLeases(t, db2), countReservations(t, db2),
+				quotaInUse(t, db2, "global"), quotaInUse(t, db2, "provider:codex")), "RH-025")
 		if err := store.VerifyLeaseKeyInvariants(context.Background(), db2.Pool, onlyK2); err == nil {
 			t.Fatal("VerifyLeaseKeyInvariants with only k2 passed after removed-key replay")
 		}
