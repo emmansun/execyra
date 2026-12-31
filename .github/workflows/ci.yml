@@ -319,6 +319,13 @@ jobs:
           $compose config -q
           $compose config --images | tee images.txt
           grep -qx 'postgres:16.4-alpine' images.txt
+          # Persist the generated secrets for the remaining steps: compose
+          # interpolates the required secret for every subcommand (up, logs,
+          # ps, down), not only for `up`.
+          {
+            echo "EXECYRA_LEASE_SECRET=$EXECYRA_LEASE_SECRET"
+            echo "EXECYRA_BOOTSTRAP_MANAGEMENT_TOKEN=$(openssl rand -hex 24)"
+          } >> "$GITHUB_ENV"
 
       - name: Generate self-signed TLS certificate
         run: |
@@ -337,8 +344,6 @@ jobs:
       - name: Build and start stack
         run: |
           set -euo pipefail
-          export EXECYRA_LEASE_SECRET="$(openssl rand -hex 32)"
-          export EXECYRA_BOOTSTRAP_MANAGEMENT_TOKEN="$(openssl rand -hex 24)"
           docker compose -f deploy/compose/docker-compose.yml up --build -d
 
       - name: Wait for TLS readiness and assert startup logs
